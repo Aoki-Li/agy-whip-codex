@@ -1,15 +1,15 @@
 {
   "name": "codex-overseer",
-  "displayName": "Codex 监工",
+  "displayName": "Agent 监工",
   "version": "1.5.5",
-  "description": "Run parallel Codex jobs with optional Git worktrees, event-driven waits, and a conversation-scoped blackboard in the sidebar.",
+  "description": "Run parallel OpenAI Codex and DeepSeek Harness (dsh) jobs with optional Git worktrees, event-driven waits, and a shared conversation blackboard in the sidebar.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "打开 Codex 监工侧边栏查看模型设置和任务状态",
-    "让 Codex 实现这个需求，完成后由你审查 git diff 并跑测试验收",
-    "派只读模式的 Codex 对当前改动做一次深度 Code Review"
+    "打开 Agent 监工侧边栏切换默认引擎（Codex / DSH）并查看任务状态",
+    "让 Codex 和 DSH 并行协作实现这个需求，先在黑板置顶契约，完成后由你审查验收",
+    "派只读模式的 DSH 或 Codex 对当前改动做一次深度 Code Review"
   ],
-  "author": "kingrichsound",
-  "homepage": "https://github.com/kingrichsound/agy-whip-codex",
-  "repository": "https://github.com/kingrichsound/agy-whip-codex"
+  "author": "Aoki-Li (forked from kingrichsound)",
+  "homepage": "https://github.com/Aoki-Li/agy-whip-codex",
+  "repository": "https://github.com/Aoki-Li/agy-whip-codex"
 }

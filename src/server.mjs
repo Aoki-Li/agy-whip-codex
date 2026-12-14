@@ -15,13 +15,15 @@ import {
   DRAGON_SPEAK_ENUM, createDragonSpeakTracker,
 } from "./dragon-speak.mjs";
 import {
-  AGENT_NAME, DEFAULT_SETTINGS, EFFORT_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS, MAX_MODEL_RESPONSE_CHARS,
-  MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, REQUIRED_SESSION_ID, SANDBOX_ENUM, SESSION_ID_SCHEMA,
-  addJobEvent, archiveResponseText, buildTurnResponse, createJobStore, defaultAgentName, effectiveJobServiceTier,
-  finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid, resolveModelServiceTier, sliceResponseText,
-  snapshotResponses, summarizeJob,
+  AGENT_NAME, BACKEND_ENUM, DEFAULT_SETTINGS, EFFORT_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS,
+  MAX_MODEL_RESPONSE_CHARS, MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, PROVIDER_SCHEMA, REQUIRED_SESSION_ID,
+  SANDBOX_ENUM, SESSION_ID_SCHEMA, addJobEvent, archiveResponseText, buildTurnResponse, createJobStore,
+  defaultAgentName, effectiveJobServiceTier, finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid,
+  resolveModelServiceTier, sliceResponseText, snapshotResponses, summarizeJob,
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier, worktreeGit } from "./codex-runtime.mjs";
+import { inferDshProvider, loadDshModels } from "./dsh-runtime.mjs";
+import { createDshUsageTracker } from "./dsh-usage.mjs";
 import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
 import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
@@ -56,6 +58,10 @@ const updateChecker = createUpdateChecker({
   instanceId: INSTANCE_ID,
   currentVersion: VERSION,
   repoSlug: parseGithubRepoSlug(PKG_MANIFEST.repository?.url),
+});
+const dshUsageTracker = createDshUsageTracker({
+  dataDir: DATA_DIR,
+  instanceId: INSTANCE_ID,
 });
 const RECONCILE_INTERVAL_MS = 4_000;
 const QUOTA_REFRESH_INTERVAL_MS = 5 * 60_000;
@@ -334,6 +340,7 @@ function buildCompactSnapshot(selectedJobId, sessionId) {
       all: jobs.length,
     },
     models: store.loadCachedModels(),
+    dshModels: loadDshModels(),
     settings: store.refreshSettings(),
     jobs: sessionJobs.slice(0, 20).map((job) => summarizeJob(job, false)),
     selectedJob: target ? { ...summarizeJob(target, false), events: [] } : null,
@@ -406,9 +413,11 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
   }
 
   const settings = store.refreshSettings();
+  const nowMs = Date.now();
   return {
     version: VERSION,
-    quota: buildQuotaView(store.loadRateLimits(), Date.now()),
+    quota: buildQuotaView(store.loadRateLimits(), nowMs),
+    dshQuota: dshUsageTracker.getDshQuotaView(nowMs),
     update: updateChecker.getUpdateView({ dismissedVersion: settings.dismissedUpdateVersion }),
     configServiceTier: readLocalConfigServiceTier(),
     engine: engineSnapshot(allJobs),
@@ -420,6 +429,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     },
     sessions: buildSessionDirectory(allJobs),
     models: store.loadCachedModels(),
+    dshModels: loadDshModels(),
     settings,
     jobs: scopedJobs.slice(0, 40).map((job) => {
       const isCurrentSession = Boolean(sessionId && job.sessionId === sessionId);
@@ -457,9 +467,11 @@ function quoteWaitArg(value) {
 }
 
 function formatJobReplyForModel(job, extraNote = "") {
-  const effectiveTier = effectiveJobServiceTier(job);
+  const backend = job.backend === "dsh" ? "dsh" : "codex";
+  const effectiveTier = backend === "dsh" ? "" : effectiveJobServiceTier(job);
   const lines = [
     `job_id: ${job.jobId}`,
+    `backend: ${backend}${job.provider ? ` (provider=${job.provider})` : ""}`,
     `agent_name: ${job.agentName}`,
     `status: ${job.status}`,
     `model: ${job.model} (reasoning_effort=${job.reasoningEffort}${effectiveTier ? `, service_tier=${effectiveTier}` : ""})`,
@@ -482,7 +494,7 @@ function formatJobReplyForModel(job, extraNote = "") {
     );
   } else if (job.status === "completed") {
     if (job.diffStat) lines.push(`\ngit diff --stat:\n${job.diffStat.slice(0, 4000)}`);
-    lines.push(`\n=== Codex 回复 ===\n${response || "(无文本输出)"}`);
+    lines.push(`\n=== ${backend === "dsh" ? "DSH" : "Codex"} 回复 ===\n${response || "(无文本输出)"}`);
   } else {
     lines.push(`\nerror: ${job.error?.slice(0, 1200) || "任务未完成"}`);
     if (response) lines.push(`\n部分输出:\n${response}`);
@@ -499,8 +511,8 @@ server.registerResource(
   "codex-monitor-ui",
   APP_URI,
   {
-    title: "Codex 监工控制台",
-    description: "Minimalist light sidebar monitor and settings panel for official Codex app-server",
+    title: "Agent 监工控制台",
+    description: "Minimalist sidebar monitor and settings panel for Codex and DeepSeek Harness",
     mimeType: "text/html;profile=mcp-app",
     _meta: {
       ui: {
@@ -522,9 +534,9 @@ server.registerResource(
 server.registerTool(
   "open_codex_monitor",
   {
-    title: "Codex 监工",
+    title: "Agent 监工",
     description:
-      "Open or refresh the Codex Overseer monitor panel in the Antigravity side pane or sidebar, scoped to the current Antigravity conversation when session_id is provided.",
+      "Open or refresh the Agent Overseer (Codex / DSH) monitor panel in the Antigravity side pane or sidebar, scoped to the current Antigravity conversation when session_id is provided.",
     inputSchema: {
       session_id: SESSION_ID_SCHEMA
         .describe("Current Antigravity Conversation ID so the side pane displays only this session's jobs by default."),
@@ -535,8 +547,8 @@ server.registerTool(
       ui: { resourceUri: APP_URI },
       "com.google.antigravity/ui": {
         entrypoints: [
-          { type: "aux_pane", title: "Codex 监工" },
-          { type: "global", title: "Codex 监工" },
+          { type: "aux_pane", title: "Agent 监工" },
+          { type: "global", title: "Agent 监工" },
         ],
       },
     },
@@ -554,15 +566,21 @@ server.registerTool(
       }
     }
     const snap = buildCompactSnapshot(args.job_id, sid);
-    const activeModelPreset = snap.models.find((m) => m.id === snap.settings.model);
-    const configTier = snap.settings.serviceTier ? null : readLocalConfigServiceTier();
-    const tierPart = snap.settings.serviceTier
-      ? `, ${formatServiceTierLabel(snap.settings.serviceTier, activeModelPreset)}`
-      : configTier !== null
-        ? `, 跟随配置(${configTier ? formatServiceTierLabel(configTier, activeModelPreset) : "标准"})`
-        : "";
     const dragonSummary = args.dragon_speak_level !== undefined ? ` | 龙语: ${snap.settings.dragonSpeakLevel}` : "";
-    const summary = `Codex 监工面板已刷新 | 默认配置: ${snap.settings.model} (${snap.settings.reasoningEffort}${tierPart}, ${snap.settings.sandbox}) | 引擎状态: ${snap.engine.state} | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})${dragonSummary}`;
+    const isDsh = snap.settings.backend === "dsh";
+    const activeBackend = isDsh ? "DSH" : "Codex";
+    const activeModel = isDsh ? snap.settings.dshModel : snap.settings.model;
+    const activeEffort = isDsh ? snap.settings.dshReasoningEffort : snap.settings.reasoningEffort;
+    const activeModelPreset = isDsh ? null : snap.models.find((m) => m.id === snap.settings.model);
+    const configTier = isDsh || snap.settings.serviceTier ? null : readLocalConfigServiceTier();
+    const tierPart = isDsh
+      ? ""
+      : snap.settings.serviceTier
+        ? `, ${formatServiceTierLabel(snap.settings.serviceTier, activeModelPreset)}`
+        : configTier !== null
+          ? `, 跟随配置(${configTier ? formatServiceTierLabel(configTier, activeModelPreset) : "标准"})`
+          : "";
+    const summary = `Agent 监工面板已刷新 | 默认配置: [${activeBackend}] ${activeModel} (${activeEffort}${tierPart}, ${snap.settings.sandbox}) | 引擎状态: ${snap.engine.state} | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})${dragonSummary}`;
     return {
       content: [{ type: "text", text: appendDragonSpeakNote(summary, sid) }],
       structuredContent: snap,
@@ -575,11 +593,17 @@ server.registerTool(
   {
     title: "派活给 Codex",
     description:
-      "Dispatch a new task to the official native Codex runtime (`codex app-server`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor.",
+      "Dispatch a new task to either the official native Codex runtime (`codex app-server`) or DeepSeek Harness (`dsh headless`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor.",
     inputSchema: {
-      prompt: z.string().min(1).describe("Detailed, structured task specification for Codex."),
+      prompt: z.string().min(1).describe("Detailed, structured task specification for the worker."),
       session_id: SESSION_ID_SCHEMA
         .describe("Current Antigravity Conversation ID to isolate this job to the active session."),
+      backend: BACKEND_ENUM.optional().describe(
+        "Execution backend: 'codex' (OpenAI Codex app-server) or 'dsh' (DeepSeek Harness headless). Auto-inferred from model name when omitted."
+      ),
+      provider: PROVIDER_SCHEMA.optional().describe(
+        "Optional DSH provider override (e.g. deepseek-account, openai-codex, zai). Only used when backend='dsh'."
+      ),
       title: z.string().optional().describe("Short human-readable title shown in the sidebar monitor."),
       agent_name: AGENT_NAME.optional().describe("Role name for this worker in the monitor and blackboard."),
       enable_board: z.boolean().optional().describe("Enable the conversation blackboard. Defaults to true with an explicit session_id."),
@@ -596,7 +620,7 @@ server.registerTool(
         "Optional one-off reasoning effort override; omit to use the user's saved default."
       ),
       service_tier: SERVICE_TIER_INPUT_SCHEMA.optional().describe(
-        "Optional one-off speed tier override (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml); omit to use the user's saved default."
+        "Optional one-off Codex speed tier override (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml); omit to use the user's saved default. Ignored for DSH."
       ),
       developer_instructions: z
         .string()
@@ -618,26 +642,44 @@ server.registerTool(
     if (drift) return formatDispatchSyncGate(drift, "codex_dispatch");
     const { sandbox: effectiveSandbox, downgraded } = store.enforceSandbox(args.sandbox);
 
-    const effectiveModel = (args.model || settings.model || DEFAULT_SETTINGS.model).trim();
+    const requestedModel = args.model?.trim();
+    const effectiveBackend = args.backend
+      ?? (requestedModel && /^(?:deepseek-|glm-)/i.test(requestedModel) ? "dsh" : (settings.backend || "codex"));
+    const effectiveModel = (
+      requestedModel ||
+      (effectiveBackend === "dsh" ? settings.dshModel || DEFAULT_SETTINGS.dshModel : settings.model || DEFAULT_SETTINGS.model)
+    ).trim();
+    const effectiveProvider = effectiveBackend === "dsh"
+      ? inferDshProvider(effectiveModel, args.provider)
+      : undefined;
     const effectiveEffort =
-      args.reasoning_effort || settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort;
-    const modelPreset = store.loadCachedModels().find((m) => m.id === effectiveModel);
+      args.reasoning_effort ||
+      (effectiveBackend === "dsh"
+        ? settings.dshReasoningEffort || DEFAULT_SETTINGS.dshReasoningEffort
+        : settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort);
+    const modelPreset = effectiveBackend === "codex"
+      ? store.loadCachedModels().find((m) => m.id === effectiveModel)
+      : undefined;
     const rawServiceTier = args.service_tier !== undefined ? args.service_tier : settings.serviceTier;
-    const effectiveServiceTier = resolveModelServiceTier(rawServiceTier, modelPreset);
+    const effectiveServiceTier = effectiveBackend === "codex"
+      ? resolveModelServiceTier(rawServiceTier, modelPreset)
+      : "";
     const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
 
-    const jobId = `cx_${crypto.randomBytes(12).toString("hex")}`;
+    const jobId = `${effectiveBackend === "dsh" ? "dsh" : "cx"}_${crypto.randomBytes(12).toString("hex")}`;
     const launchNonce = crypto.randomBytes(12).toString("hex");
     const now = new Date().toISOString();
     const job = {
       jobId,
+      backend: effectiveBackend,
+      ...(effectiveProvider ? { provider: effectiveProvider } : {}),
       sessionId: sid,
-      agentName: args.agent_name ?? defaultAgentName(jobId),
+      agentName: args.agent_name ?? defaultAgentName(jobId, effectiveBackend),
       enableBoard: Boolean(args.session_id) && args.enable_board !== false,
       developerInstructions: args.developer_instructions,
       ownerInstanceId: INSTANCE_ID,
       launchNonce,
-      title: (args.title || args.prompt.split(/\r?\n/)[0] || "Codex 任务").slice(0, 60),
+      title: (args.title || args.prompt.split(/\r?\n/)[0] || (effectiveBackend === "dsh" ? "DSH 任务" : "Codex 任务")).slice(0, 60),
       cwd: path.resolve(args.cwd || process.cwd()),
       status: "running",
       whipCount: 0,
@@ -660,7 +702,7 @@ server.registerTool(
     addJobEvent(
       job,
       "dispatch",
-      `agent=${job.agentName} · model=${effectiveModel} · effort=${effectiveEffort}${
+      `backend=${effectiveBackend}${effectiveProvider ? `/${effectiveProvider}` : ""} · agent=${job.agentName} · model=${effectiveModel} · effort=${effectiveEffort}${
         effectiveServiceTier ? ` · tier=${formatServiceTierLabel(effectiveServiceTier, modelPreset)}` : ""
       } · sandbox=${effectiveSandbox}${
         downgraded ? " (已按安全锁降级)" : ""
@@ -669,10 +711,14 @@ server.registerTool(
     store.writeTurnInput(jobId, 0, launchNonce, {
       version: 1, jobId, whipCount: 0, launchNonce, prompt: args.prompt,
       worktree: Boolean(args.worktree), isWhip: false,
-      baseServiceTier: effectiveServiceTier,
-      serviceTier: effectiveServiceTier,
-      serviceTierMode: effectiveServiceTier ? "override" : "inherit",
-      hasTurnServiceTierOverride: false,
+      ...(effectiveBackend === "codex"
+        ? {
+            baseServiceTier: effectiveServiceTier,
+            serviceTier: effectiveServiceTier,
+            serviceTierMode: effectiveServiceTier ? "override" : "inherit",
+            hasTurnServiceTierOverride: false,
+          }
+        : {}),
     });
     try {
       store.updateJobs((jobs) => {
@@ -709,7 +755,7 @@ server.registerTool(
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
       service_tier: SERVICE_TIER_INPUT_SCHEMA.optional().describe(
-        "Optional one-off speed tier override for this rework turn only (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml). Does not change the job's baseline tier for later turns."
+        "Optional one-off Codex speed tier override for this rework turn only (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml). Does not change the job's baseline tier for later turns. Ignored for DSH."
       ),
       wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
     },
@@ -747,22 +793,31 @@ server.registerTool(
         const policy = store.enforceSandbox(target.sandbox);
         target.sandbox = policy.sandbox;
         downgraded = policy.downgraded;
-        if (args.model?.trim()) target.model = args.model.trim();
+        if (args.model?.trim()) {
+          target.model = args.model.trim();
+          if (target.backend === "dsh") {
+            target.provider = inferDshProvider(target.model);
+          }
+        }
         if (args.reasoning_effort) target.reasoningEffort = args.reasoning_effort;
-        const modelPreset = store.loadCachedModels().find((m) => m.id === target.model);
-        if (args.model?.trim() && target.serviceTier) {
-          target.serviceTier = resolveModelServiceTier(target.serviceTier, modelPreset);
+        const isCodexTarget = target.backend !== "dsh";
+        const modelPreset = isCodexTarget ? store.loadCachedModels().find((m) => m.id === target.model) : undefined;
+        let hasTurnServiceTierOverride = false;
+        let effectiveTurnTier = "";
+        if (isCodexTarget) {
+          if (args.model?.trim() && target.serviceTier) {
+            target.serviceTier = resolveModelServiceTier(target.serviceTier, modelPreset);
+          }
+          hasTurnServiceTierOverride = args.service_tier !== undefined;
+          if (hasTurnServiceTierOverride) {
+            effectiveTurnTier = resolveModelServiceTier(args.service_tier, modelPreset);
+            target.turnServiceTier = effectiveTurnTier;
+          } else {
+            delete target.turnServiceTier;
+            effectiveTurnTier = target.serviceTier ? resolveModelServiceTier(target.serviceTier, modelPreset) : "";
+          }
+          delete target.resolvedServiceTier;
         }
-        const hasTurnServiceTierOverride = args.service_tier !== undefined;
-        let effectiveTurnTier;
-        if (hasTurnServiceTierOverride) {
-          effectiveTurnTier = resolveModelServiceTier(args.service_tier, modelPreset);
-          target.turnServiceTier = effectiveTurnTier;
-        } else {
-          delete target.turnServiceTier;
-          effectiveTurnTier = target.serviceTier ? resolveModelServiceTier(target.serviceTier, modelPreset) : "";
-        }
-        delete target.resolvedServiceTier;
         // Archive the latest turn before clearing the per-turn fields.
         const previous = target.responses.find(({ whipCount }) => whipCount === target.whipCount);
         if (previous && target.lastResponse.length > previous.text.length) {
@@ -777,10 +832,14 @@ server.registerTool(
         store.writeTurnInput(jobId, nextWhip, launchNonce, {
           version: 1, jobId, whipCount: nextWhip, launchNonce, prompt: args.prompt,
           worktree: false, isWhip: true,
-          baseServiceTier: target.serviceTier || "",
-          serviceTier: effectiveTurnTier,
-          serviceTierMode: effectiveTurnTier ? "override" : "inherit",
-          hasTurnServiceTierOverride,
+          ...(isCodexTarget
+            ? {
+                baseServiceTier: target.serviceTier || "",
+                serviceTier: effectiveTurnTier,
+                serviceTierMode: effectiveTurnTier ? "override" : "inherit",
+                hasTurnServiceTierOverride,
+              }
+            : {}),
         });
         target.whipCount = nextWhip;
         target.status = "running";
@@ -796,7 +855,7 @@ server.registerTool(
         target.diffStat = "";
         target.diffText = "";
         target.changedFiles = [];
-        const whipTierNote = hasTurnServiceTierOverride
+        const whipTierNote = isCodexTarget && hasTurnServiceTierOverride
           ? ` [tier=${formatServiceTierLabel(effectiveTurnTier, modelPreset)}]`
           : "";
         addJobEvent(target, "whip", `第 ${nextWhip} 鞭返工${whipTierNote}：${args.prompt.slice(0, 220)}`);
@@ -854,16 +913,16 @@ server.registerTool(
       const listText =
         list.length === 0
           ? sid
-            ? "当前会话没有 Codex 任务记录。"
-            : "当前没有 Codex 任务记录。"
+            ? "当前会话没有任务记录。"
+            : "当前没有任务记录。"
           : list
               .slice(0, 15)
               .map(
                 (j) => {
-                  const tier = effectiveJobServiceTier(j);
-                  const preset = cachedModels.find((m) => m.id === j.model);
+                  const tier = j.backend === "dsh" ? "" : effectiveJobServiceTier(j);
+                  const preset = tier ? cachedModels.find((m) => m.id === j.model) : undefined;
                   const tierPart = tier && tier !== "default" ? `/${formatServiceTierLabel(tier, preset)}` : "";
-                  return `- ${j.jobId} [${j.status}] ${j.agentName} · ${j.title} (${j.model}/${j.reasoningEffort}${tierPart}, whip=${j.whipCount})`;
+                  return `- ${j.jobId} [${j.backend || "codex"}] [${j.status}] ${j.agentName} · ${j.title} (${j.model}/${j.reasoningEffort}${tierPart}, whip=${j.whipCount})`;
                 }
               )
               .join("\n");
@@ -1163,6 +1222,7 @@ server.registerTool(
       { allJobs, includePrompts: args.include_prompts, includeResponses: args.include_responses }
     );
     maybeScheduleQuotaRefresh(allJobs);
+    dshUsageTracker.maybeScheduleRefresh();
     updateChecker.maybeScheduleCheck();
     return { content: [{ type: "text", text: "ok" }], structuredContent: snap };
   }
@@ -1170,12 +1230,22 @@ server.registerTool(
 
 server.registerTool("app_refresh_quota", {
   title: "App Refresh Quota",
-  description: "Refresh Codex account quota for the sidebar.",
-  inputSchema: APP_SNAPSHOT_SELECTION,
+  description: "Refresh Codex subscription quota or DSH DeepSeek balance & today usage for the sidebar.",
+  inputSchema: {
+    ...APP_SNAPSHOT_SELECTION,
+    backend: BACKEND_ENUM.optional(),
+  },
   _meta: APP_ONLY_META,
 }, async (args, extra) => {
   const sid = appSessionId(args, extra);
-  const { quotaError } = await runMetadataProbe({ updateModels: false });
+  const targetBackend = args.backend ?? store.refreshSettings().backend ?? "codex";
+  let quotaError;
+  if (targetBackend === "dsh") {
+    const res = await dshUsageTracker.refresh({ bypassCooldown: true });
+    if (!res.ok) quotaError = res.error;
+  } else {
+    ({ quotaError } = await runMetadataProbe({ updateModels: false }));
+  }
   const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope ?? (sid ? "session" : "all"), sid);
   return { ...textResult(quotaError || "ok", Boolean(quotaError)), structuredContent: snap };
 });
@@ -1208,8 +1278,11 @@ server.registerTool(
     title: "App Update Settings",
     description: "Persist user-selected Codex defaults, Dragon-Speak level, and Markdown display preference.",
     inputSchema: {
+      backend: BACKEND_ENUM.optional(),
       model: z.string().min(1).optional(),
+      dsh_model: z.string().min(1).optional(),
       reasoning_effort: EFFORT_SCHEMA.optional(),
+      dsh_reasoning_effort: EFFORT_SCHEMA.optional(),
       service_tier: SERVICE_TIER_INPUT_SCHEMA.optional(),
       sandbox: SANDBOX_ENUM.optional(),
       dragon_speak_level: DRAGON_SPEAK_ENUM.optional(),
@@ -1225,8 +1298,11 @@ server.registerTool(
     const sid = appSessionId(args, extra);
     try {
       store.updateSettingsLocked((next) => {
+        if (args.backend) next.backend = args.backend;
         if (args.model) next.model = args.model.trim();
+        if (args.dsh_model) next.dshModel = args.dsh_model.trim();
         if (args.reasoning_effort) next.reasoningEffort = args.reasoning_effort;
+        if (args.dsh_reasoning_effort) next.dshReasoningEffort = args.dsh_reasoning_effort;
         if (args.service_tier !== undefined) {
           const modelPreset = store.loadCachedModels().find((m) => m.id === next.model);
           next.serviceTier = resolveModelServiceTier(args.service_tier, modelPreset);

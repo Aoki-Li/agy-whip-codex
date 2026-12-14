@@ -519,6 +519,9 @@ const TURN_EVENT_METHODS = new Set([
   "item/started", "item/completed", "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
   "turn/diff/updated", "turn/completed", "error",
 ]);
+// Codex Desktop hides `ambient_suggestions` threads from its sidebar, catalog, and search while running,
+// and `thread/archive` hides completed threads at the app-server protocol level.
+const HIDDEN_THREAD_SOURCE = "ambient_suggestions";
 
 function parseModelServiceTierEntries(entries, { allowObjects = true } = {}) {
   const seen = new Set();
@@ -1243,6 +1246,39 @@ class CodexAppServerClient {
     await this.onProgress?.(job, { immediate: true });
   }
 
+  async startThreadOn(conn, params) {
+    try {
+      return await this.sendRequestOn(conn, "thread/start", { ...params, threadSource: HIDDEN_THREAD_SOURCE });
+    } catch (error) {
+      if (error?.code === -32602 || /threadSource|unknown field/i.test(errorMessage(error))) {
+        return this.sendRequestOn(conn, "thread/start", params);
+      }
+      throw error;
+    }
+  }
+
+  async resumeThreadOn(conn, params) {
+    try {
+      return await this.sendRequestOn(conn, "thread/resume", params);
+    } catch (error) {
+      if (/\barchived\b/i.test(errorMessage(error))) {
+        await this.sendRequestOn(conn, "thread/unarchive", { threadId: params.threadId }, 10_000);
+        return this.sendRequestOn(conn, "thread/resume", params);
+      }
+      throw error;
+    }
+  }
+
+  async archiveThreadOn(conn, threadId) {
+    if (!conn || conn.closed || !threadId) return;
+    try {
+      await this.sendRequestOn(conn, "thread/archive", { threadId }, 5_000);
+      conn.resumedThreads.delete(threadId);
+    } catch {
+      // Best-effort protocol hiding must never fail or mask a turn outcome.
+    }
+  }
+
   async readEffectiveConfigServiceTier(conn, cwd) {
     try {
       const res = await this.sendRequestOn(conn, "config/read", cwd ? { cwd } : {}, 5_000);
@@ -1317,7 +1353,9 @@ class CodexAppServerClient {
         developerInstructions: threadDeveloperInstructions(job),
         ...(threadId ? { threadId } : {}),
       };
-      const result = await this.sendRequestOn(conn, threadId ? "thread/resume" : "thread/start", params);
+      const result = threadId
+        ? await this.resumeThreadOn(conn, params)
+        : await this.startThreadOn(conn, params);
       if (!threadId) {
         if (!result?.thread?.id) throw new Error("codex app-server 未返回 thread.id");
         job.threadId = result.thread.id;
@@ -1330,55 +1368,59 @@ class CodexAppServerClient {
       if (!threadId || tierChanged) await this.onProgress?.(job, { immediate: true });
     }
 
-    if (job.cancelRequested) return;
-    await this.applySandboxCeiling(job);
-    if (job.cancelRequested) return;
-
-    const turnRpcTier = encodeRpcServiceTier(baselineTier && (returnedTier || baselineTier));
-    job._turnStreamText = "";
-    job._finalAgentMessages = "";
-    job._turnError = undefined;
-    const starting = { events: [], bytes: 0, completions: new Map() };
-    conn.startingTurns.set(job.threadId, starting);
     try {
-      const turnDone = await this.sendRequestOn(conn, "turn/start", {
-        threadId: job.threadId,
-        input: [{ type: "text", text: prompt, text_elements: [] }],
-        model: job.model,
-        effort: job.reasoningEffort,
-        ...(turnRpcTier !== undefined ? { serviceTier: turnRpcTier } : {}),
-        ...(turnOnlyTier ? { serviceTierForTurn: canonicalServiceTierAlias(turnOnlyTier) } : {}),
-        cwd: job.cwd,
-        approvalPolicy: "never",
-        sandboxPolicy: buildSandboxPolicy(job),
-      }, 30_000, (result) => {
-        const turnId = result?.turn?.id;
-        if (!turnId) throw new Error("codex app-server 未返回 turn.id");
-        if (turnOnlyTier) {
-          // The thread reply describes the baseline. A scoped turn may omit its resolved tier.
-          const resolvedTier = readRpcServiceTier(result.turn) || readRpcServiceTier(result);
-          this.recordResolvedServiceTier(conn, job, turnOnlyTier, resolvedTier);
-        }
-        job.activeTurnId = turnId;
-        const key = JSON.stringify([job.threadId, turnId]);
-        const promise = new Promise((resolve) => {
-          conn.turnWaiters.set(key, resolve);
-        });
-        conn.startingTurns.delete(job.threadId);
-        for (const { method, params } of starting.events) this.handleNotification(conn, method, params);
-        const completed = starting.completions.get(turnId);
-        if (completed) this.handleNotification(conn, "turn/completed", completed);
-        return { promise };
-      });
+      if (job.cancelRequested) return;
+      await this.applySandboxCeiling(job);
+      if (job.cancelRequested) return;
 
-      if (job.cancelRequested) void this.sendInterruptOn(conn, job);
-      await this.onProgress?.(job, { immediate: true });
-      const outcome = await turnDone.promise;
-      if (outcome.error) throw outcome.error;
-      return outcome.turn;
+      const turnRpcTier = encodeRpcServiceTier(baselineTier && (returnedTier || baselineTier));
+      job._turnStreamText = "";
+      job._finalAgentMessages = "";
+      job._turnError = undefined;
+      const starting = { events: [], bytes: 0, completions: new Map() };
+      conn.startingTurns.set(job.threadId, starting);
+      try {
+        const turnDone = await this.sendRequestOn(conn, "turn/start", {
+          threadId: job.threadId,
+          input: [{ type: "text", text: prompt, text_elements: [] }],
+          model: job.model,
+          effort: job.reasoningEffort,
+          ...(turnRpcTier !== undefined ? { serviceTier: turnRpcTier } : {}),
+          ...(turnOnlyTier ? { serviceTierForTurn: canonicalServiceTierAlias(turnOnlyTier) } : {}),
+          cwd: job.cwd,
+          approvalPolicy: "never",
+          sandboxPolicy: buildSandboxPolicy(job),
+        }, 30_000, (result) => {
+          const turnId = result?.turn?.id;
+          if (!turnId) throw new Error("codex app-server 未返回 turn.id");
+          if (turnOnlyTier) {
+            // The thread reply describes the baseline. A scoped turn may omit its resolved tier.
+            const resolvedTier = readRpcServiceTier(result.turn) || readRpcServiceTier(result);
+            this.recordResolvedServiceTier(conn, job, turnOnlyTier, resolvedTier);
+          }
+          job.activeTurnId = turnId;
+          const key = JSON.stringify([job.threadId, turnId]);
+          const promise = new Promise((resolve) => {
+            conn.turnWaiters.set(key, resolve);
+          });
+          conn.startingTurns.delete(job.threadId);
+          for (const { method, params } of starting.events) this.handleNotification(conn, method, params);
+          const completed = starting.completions.get(turnId);
+          if (completed) this.handleNotification(conn, "turn/completed", completed);
+          return { promise };
+        });
+
+        if (job.cancelRequested) void this.sendInterruptOn(conn, job);
+        await this.onProgress?.(job, { immediate: true });
+        const outcome = await turnDone.promise;
+        if (outcome.error) throw outcome.error;
+        return outcome.turn;
+      } finally {
+        if (conn.startingTurns.get(job.threadId) === starting) conn.startingTurns.delete(job.threadId);
+        if (job.activeTurnId) conn.turnWaiters.delete(JSON.stringify([job.threadId, job.activeTurnId]));
+      }
     } finally {
-      if (conn.startingTurns.get(job.threadId) === starting) conn.startingTurns.delete(job.threadId);
-      if (job.activeTurnId) conn.turnWaiters.delete(JSON.stringify([job.threadId, job.activeTurnId]));
+      if (job.threadId && !conn.closed) await this.archiveThreadOn(conn, job.threadId);
     }
   }
 

@@ -6,7 +6,15 @@ import { DEFAULT_DRAGON_SPEAK_LEVEL, normalizeDragonSpeakLevel } from "./dragon-
 import { sanitizeRateLimitsRecord } from "./rate-limits.mjs";
 import { parseSemver } from "./update-check.mjs";
 
-const MAX_HISTORY_JOBS = 50;
+const MAX_HISTORY_JOBS = 20;
+const FULL_HISTORY_JOBS = 5;
+const ARCHIVED_MAX_EVENTS = 20;
+const ARCHIVED_MAX_EVENT_CHARS = 300;
+const ARCHIVED_MAX_PROMPTS = 3;
+const ARCHIVED_MAX_PROMPT_CHARS = 4_000;
+const ARCHIVED_MAX_RESPONSES = 3;
+const ARCHIVED_MAX_RESPONSE_CHARS = 8_000;
+const ARCHIVED_MAX_LAST_RESPONSE_CHARS = 12_000;
 const MAX_EVENTS_PER_JOB = 200;
 const MAX_PROMPTS_PER_JOB = 20;
 const MAX_STORED_PROMPT_CHARS = 32_000;
@@ -23,8 +31,11 @@ const LATEST_RESPONSE_TRUNCATION = "\n\n…（该轮回复已截断）";
 const SNAPSHOT_RESPONSE_TRUNCATION = "\n\n…（超出侧边栏快照体积上限，已截断）";
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_SETTINGS = {
+  backend: "codex",
   model: "gpt-6.2-sol",
+  dshModel: "deepseek-v4-pro",
   reasoningEffort: "high",
+  dshReasoningEffort: "high",
   serviceTier: "",
   sandbox: "workspace-write",
   approvalPolicy: "never",
@@ -67,6 +78,8 @@ const DEFAULT_MODEL_PRESETS = [
   },
 ];
 
+const BACKEND_ENUM = z.enum(["codex", "dsh"]);
+const PROVIDER_SCHEMA = z.string().trim().min(1).max(64);
 const EFFORT_SCHEMA = z.string().trim().regex(/^[a-z0-9_-]{1,32}$/);
 const SERVICE_TIER_SLUG_RE = /^[a-z0-9_-]{1,32}$/;
 const SERVICE_TIER_SCHEMA = z.string().trim().toLowerCase().regex(SERVICE_TIER_SLUG_RE);
@@ -134,10 +147,10 @@ function formatServiceTierLabel(tier, modelPreset) {
   const norm = normalizeServiceTier(tier);
   if (!norm) return "跟随配置";
   if (norm === "default") return "标准";
+  if (norm === "priority" || norm === "fast") return "⚡ 快速";
+  if (norm === "ultrafast") return "⚡⚡ 超快";
   const matched = modelPreset?.serviceTiers?.find((item) => item.id === norm || isSameServiceTier(item.id, norm));
   if (matched?.name) return matched.name;
-  if (norm === "priority" || norm === "fast") return "Fast";
-  if (norm === "ultrafast") return "Ultrafast";
   if (norm === "flex") return "Flex";
   return norm;
 }
@@ -188,11 +201,12 @@ function loadJsonStrict(filePath, fallbackOnEnoent) {
   }
 }
 
-function saveJson(filePath, value, instanceId, { mode } = {}) {
+function saveJson(filePath, value, instanceId, { mode, compact = false } = {}) {
   const owner = JOB_ID_PATTERN.test(instanceId ?? "") ? instanceId : "tmp";
   const tmp = `${filePath}.${owner}.${crypto.randomBytes(8).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: "utf8", mode, flag: "wx" });
+    const serialized = compact ? JSON.stringify(value) : JSON.stringify(value, null, 2);
+    fs.writeFileSync(tmp, serialized, { encoding: "utf8", mode, flag: "wx" });
     fs.renameSync(tmp, filePath);
   } catch (error) {
     if (error.code !== "EEXIST" || error.syscall !== "open") {
@@ -208,16 +222,23 @@ function saveJson(filePath, value, instanceId, { mode } = {}) {
 
 function sanitizeSettings(raw) {
   const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const backendRes = BACKEND_ENUM.safeParse(obj.backend);
   const model = typeof obj.model === "string" && obj.model.trim() ? obj.model.trim() : DEFAULT_SETTINGS.model;
+  const dshModel = typeof obj.dshModel === "string" && obj.dshModel.trim() ? obj.dshModel.trim() : DEFAULT_SETTINGS.dshModel;
   const effortRes = EFFORT_SCHEMA.safeParse(obj.reasoningEffort);
+  const dshEffortRes = EFFORT_SCHEMA.safeParse(obj.dshReasoningEffort);
   const sandboxRes = SANDBOX_ENUM.safeParse(obj.sandbox);
   const maxWait =
     typeof obj.maxWaitSeconds === "number" && obj.maxWaitSeconds >= 5 && obj.maxWaitSeconds <= 50
       ? obj.maxWaitSeconds
       : DEFAULT_SETTINGS.maxWaitSeconds;
+  const reasoningEffort = effortRes.success ? effortRes.data : DEFAULT_SETTINGS.reasoningEffort;
   return {
+    backend: backendRes.success ? backendRes.data : DEFAULT_SETTINGS.backend,
     model,
-    reasoningEffort: effortRes.success ? effortRes.data : DEFAULT_SETTINGS.reasoningEffort,
+    dshModel,
+    reasoningEffort,
+    dshReasoningEffort: dshEffortRes.success ? dshEffortRes.data : reasoningEffort,
     serviceTier: normalizeServiceTier(obj.serviceTier),
     sandbox: sandboxRes.success ? sandboxRes.data : DEFAULT_SETTINGS.sandbox,
     approvalPolicy: "never", // Only non-interactive mode supported until approval UI exists
@@ -269,12 +290,13 @@ function validTimestamp(value) {
   return calendarDate.getUTCDate() === day;
 }
 
-function defaultAgentName(jobId) {
-  return `codex-${jobId.slice(-4)}`;
+function defaultAgentName(jobId, backend = "codex") {
+  return `${backend === "dsh" ? "dsh" : "codex"}-${jobId.slice(-4)}`;
 }
 
 function sanitizeJob(raw) {
   if (!raw || typeof raw !== "object" || typeof raw.jobId !== "string") return null;
+  const backend = raw.backend === "dsh" ? "dsh" : "codex";
   const status = VALID_STATUSES.has(raw.status) ? raw.status : "failed";
   const events = Array.isArray(raw.events)
     ? raw.events
@@ -314,8 +336,10 @@ function sanitizeJob(raw) {
   }
   return {
     jobId: raw.jobId,
+    backend,
+    ...(typeof raw.provider === "string" && raw.provider.trim() ? { provider: raw.provider.trim() } : {}),
     sessionId: typeof raw.sessionId === "string" && raw.sessionId.trim() ? raw.sessionId : undefined,
-    agentName: AGENT_NAME.safeParse(raw.agentName).data ?? defaultAgentName(raw.jobId),
+    agentName: AGENT_NAME.safeParse(raw.agentName).data ?? defaultAgentName(raw.jobId, backend),
     enableBoard: raw.enableBoard === true && typeof raw.sessionId === "string" && Boolean(raw.sessionId.trim()),
     developerInstructions: typeof raw.developerInstructions === "string" ? raw.developerInstructions : undefined,
     worktreePath: typeof raw.worktreePath === "string" ? raw.worktreePath : undefined,
@@ -373,7 +397,7 @@ function ownerPid(instanceId) {
   return typeof instanceId === "string" ? Number(instanceId.match(/^inst_(\d+)_/)?.[1]) || 0 : 0;
 }
 
-function withFileLock(lockPath, instanceId, update, waitMs = 5000) {
+function withFileLock(lockPath, instanceId, update, waitMs = 20_000) {
   // Publish the owner and acquire the lock in one filesystem operation.
   const candidate = `${lockPath}.${instanceId}`;
   fs.writeFileSync(candidate, instanceId);
@@ -499,10 +523,53 @@ function finishJobRecord(job, status, error, eventType, eventText) {
   return job;
 }
 
+function compactArchivedTerminalJob(job) {
+  const events = Array.isArray(job.events) ? job.events : [];
+  const keyEvents = events.filter((e) => e && e.type !== "delta" && e.type !== "think");
+  const trimmedEvents = (keyEvents.length > 0 ? keyEvents : events)
+    .slice(-ARCHIVED_MAX_EVENTS)
+    .map((e) => ({
+      ts: e.ts,
+      type: e.type,
+      text: typeof e.text === "string" && e.text.length > ARCHIVED_MAX_EVENT_CHARS
+        ? e.text.slice(0, ARCHIVED_MAX_EVENT_CHARS) + "…"
+        : e.text,
+    }));
+  const trimmedPrompts = Array.isArray(job.prompts)
+    ? job.prompts.slice(-ARCHIVED_MAX_PROMPTS).map((p) => ({
+        ...p,
+        text: typeof p.text === "string" && p.text.length > ARCHIVED_MAX_PROMPT_CHARS
+          ? sliceResponseText(p.text, ARCHIVED_MAX_PROMPT_CHARS) + "\n…（历史派活指令已压缩）"
+          : p.text,
+      }))
+    : [];
+  const trimmedResponses = Array.isArray(job.responses)
+    ? job.responses.slice(-ARCHIVED_MAX_RESPONSES).map((r) => ({
+        ...r,
+        text: typeof r.text === "string" && r.text.length > ARCHIVED_MAX_RESPONSE_CHARS
+          ? sliceResponseText(r.text, ARCHIVED_MAX_RESPONSE_CHARS) + "\n…（历史回复已压缩）"
+          : r.text,
+      }))
+    : [];
+  const lastResponse = typeof job.lastResponse === "string" && job.lastResponse.length > ARCHIVED_MAX_LAST_RESPONSE_CHARS
+    ? sliceResponseText(job.lastResponse, ARCHIVED_MAX_LAST_RESPONSE_CHARS) + "\n…（历史回复已压缩）"
+    : (job.lastResponse || "");
+  return {
+    ...job,
+    events: trimmedEvents,
+    prompts: trimmedPrompts,
+    responses: trimmedResponses,
+    lastResponse,
+    diffText: "",
+  };
+}
+
 function summarizeJob(j, includeProgress = true) {
   const lastEv = j.events[j.events.length - 1];
   return {
     jobId: j.jobId,
+    backend: j.backend === "dsh" ? "dsh" : "codex",
+    ...(j.provider ? { provider: j.provider } : {}),
     sessionId: j.sessionId,
     agentName: j.agentName,
     worktreePath: j.worktreePath,
@@ -1015,9 +1082,21 @@ function createJobStore({ dataDir, instanceId }) {
       if (!Array.isArray(signals)) throw new TypeError("A jobs update must return an array of completion records.");
       const finishing = new Map(signals.map((job) => [job.jobId, job.whipCount]));
       let terminalCount = 0;
-      const retained = jobs.filter((job) => job.status === "running" || job.worktreePath || isLiveForeignJob(job) ||
-        terminalCount++ < MAX_HISTORY_JOBS || finishing.get(job.jobId) === job.whipCount);
-      saveJson(JOBS_FILE, retained, instanceId);
+      const retained = [];
+      for (const job of jobs) {
+        const isFinishing = finishing.get(job.jobId) === job.whipCount;
+        if (job.status === "running" || job.worktreePath || isLiveForeignJob(job) || isFinishing) {
+          retained.push(job);
+          continue;
+        }
+        const rank = terminalCount++;
+        if (rank < FULL_HISTORY_JOBS) {
+          retained.push(job);
+        } else if (rank < MAX_HISTORY_JOBS) {
+          retained.push(compactArchivedTerminalJob(job));
+        }
+      }
+      saveJson(JOBS_FILE, retained, instanceId, { compact: true });
       for (const job of retained) previousIds.delete(job.jobId);
       if (previousIds.size > 0) {
         afterJobsCommit(() => {
@@ -1091,6 +1170,7 @@ export {
   MAX_STORED_TURN_RESPONSE_CHARS, MAX_LATEST_RESPONSE_CHARS, MAX_SNAPSHOT_RESPONSES_BYTES, MAX_STORED_RESPONSE_CHARS,
   MAX_MODEL_RESPONSE_CHARS, MAX_DIFF_CHARS, DIFF_TRUNCATION_MARKER, HISTORY_RESPONSE_TRUNCATION,
   LATEST_RESPONSE_TRUNCATION, SNAPSHOT_RESPONSE_TRUNCATION, MAX_LINE_BYTES, DEFAULT_SETTINGS, DEFAULT_MODEL_PRESETS,
+  BACKEND_ENUM, PROVIDER_SCHEMA,
   EFFORT_SCHEMA, SERVICE_TIER_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME,
   SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK, LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
   normalizeServiceTier, canonicalServiceTierAlias, dedupeModelServiceTiers, isSameServiceTier, resolveModelServiceTier,

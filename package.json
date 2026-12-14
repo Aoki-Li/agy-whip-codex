@@ -5,17 +5,18 @@
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "https://github.com/kingrichsound/agy-whip-codex.git"
+    "url": "https://github.com/Aoki-Li/agy-whip-codex.git"
   },
-  "homepage": "https://github.com/kingrichsound/agy-whip-codex#readme",
+  "homepage": "https://github.com/Aoki-Li/agy-whip-codex#readme",
   "bugs": {
-    "url": "https://github.com/kingrichsound/agy-whip-codex/issues"
+    "url": "https://github.com/Aoki-Li/agy-whip-codex/issues"
   },
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "build:ui": "node scripts/build-ui.mjs"
+    "build:ui": "node scripts/build-ui.mjs",
+    "sync:plugin": "node scripts/sync-plugin.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

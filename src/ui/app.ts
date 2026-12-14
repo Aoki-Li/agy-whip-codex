@@ -8,9 +8,14 @@ declare const __APP_VERSION__: string;
 
 type DragonSpeakLevel = "L0" | "L1" | "L2" | "L3";
 
+type BackendKind = "codex" | "dsh";
+
 interface Settings {
+  backend: BackendKind;
   model: string;
+  dshModel: string;
   reasoningEffort: string;
+  dshReasoningEffort?: string;
   serviceTier?: string;
   sandbox: string;
   approvalPolicy: string;
@@ -38,6 +43,7 @@ interface ModelServiceTier {
 interface ModelPreset {
   id: string;
   displayName: string;
+  provider?: string;
   efforts: string[];
   serviceTiers?: ModelServiceTier[];
   defaultServiceTier?: string | null;
@@ -82,6 +88,8 @@ interface JobWorkspace {
 
 interface JobSummary {
   jobId: string;
+  backend?: BackendKind;
+  provider?: string;
   sessionId?: string;
   agentName: string;
   worktreePath?: string;
@@ -147,6 +155,19 @@ interface UpdateView {
   availableUpdate: { version: string; releaseUrl: string } | null;
 }
 
+interface DshQuotaView {
+  status: "unknown" | "available" | "stale" | "unsupported";
+  date?: string;
+  currency?: string;
+  balance?: number | null;
+  todayUsage?: number | null;
+  grantedBalance?: number | null;
+  toppedUpBalance?: number | null;
+  source?: "dsh-ledger" | "deepseek-api" | null;
+  updatedAtMs?: number | null;
+  error?: string | null;
+}
+
 interface Snapshot {
   version?: string;
   configServiceTier?: string | null;
@@ -155,6 +176,7 @@ interface Snapshot {
     primary?: QuotaWindow | null;
     secondary?: QuotaWindow | null;
   };
+  dshQuota?: DshQuotaView;
   update?: UpdateView;
   engine: {
     state: "idle" | "starting" | "ready" | "error";
@@ -170,6 +192,7 @@ interface Snapshot {
     all: number;
   };
   models?: ModelPreset[];
+  dshModels?: ModelPreset[];
   settings: Settings;
   dragonSpeakContextText?: string;
   jobs: JobSummary[];
@@ -283,6 +306,16 @@ let modelPresets: ModelPreset[] = [
   },
 ];
 
+const DEEPSEEK_DSH_EFFORTS = ["off", "low", "high", "max"];
+const DEFAULT_DSH_EFFORTS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+let dshModelPresets: ModelPreset[] = [
+  { id: "deepseek-v4-pro", displayName: "DeepSeek-V4-Pro", provider: "deepseek-account", efforts: DEEPSEEK_DSH_EFFORTS },
+  { id: "deepseek-flash", displayName: "DeepSeek-V4.1-Flash", provider: "deepseek-account", efforts: DEEPSEEK_DSH_EFFORTS },
+  { id: "gpt-6.2-astra", displayName: "GPT-6.2 Astra", provider: "openai-codex", efforts: DEFAULT_DSH_EFFORTS },
+  { id: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", provider: "openai-codex", efforts: DEFAULT_DSH_EFFORTS },
+  { id: "glm-5.3", displayName: "GLM-5.3", provider: "zai", efforts: DEFAULT_DSH_EFFORTS },
+];
+
 const el = {
   engineDot: document.getElementById("engine-dot")!,
   engineText: document.getElementById("engine-text")!,
@@ -317,9 +350,12 @@ const el = {
   settingsToggle: document.getElementById("settings-toggle") as HTMLButtonElement,
   settingsSummary: document.getElementById("settings-summary")!,
   settingsBody: document.getElementById("settings-body")!,
+  backendSeg: document.getElementById("backend-seg")!,
   inputModel: document.getElementById("input-model") as HTMLInputElement,
   modelChips: document.getElementById("model-chips")!,
+  effortHint: document.getElementById("effort-hint")!,
   effortSeg: document.getElementById("effort-seg")!,
+  serviceTierField: document.getElementById("service-tier-field")!,
   serviceTierHint: document.getElementById("service-tier-hint")!,
   serviceTierSeg: document.getElementById("service-tier-seg")!,
   sandboxSeg: document.getElementById("sandbox-seg")!,
@@ -355,8 +391,11 @@ const el = {
 };
 
 let draftSettings: Settings = {
+  backend: "codex",
   model: "gpt-6.2-sol",
+  dshModel: "deepseek-v4-pro",
   reasoningEffort: "high",
+  dshReasoningEffort: "high",
   serviceTier: "",
   sandbox: "workspace-write",
   approvalPolicy: "never",
@@ -412,6 +451,109 @@ function showToast(node: HTMLElement, msg: string, isErr = false) {
   }
 }
 
+function activePresets(): ModelPreset[] {
+  return draftSettings.backend === "dsh" ? dshModelPresets : modelPresets;
+}
+
+function activeDraftModel(): string {
+  return draftSettings.backend === "dsh" ? draftSettings.dshModel : draftSettings.model;
+}
+
+function activeDraftEffort(): string {
+  return draftSettings.backend === "dsh"
+    ? (draftSettings.dshReasoningEffort || draftSettings.reasoningEffort || "high")
+    : (draftSettings.reasoningEffort || "high");
+}
+
+function setActiveDraftEffort(effort: string) {
+  if (draftSettings.backend === "dsh") {
+    draftSettings.dshReasoningEffort = effort;
+  } else {
+    draftSettings.reasoningEffort = effort;
+  }
+}
+
+interface EffortMeta {
+  label: string;
+  hint: string;
+  codexDetail: string;
+  dshDetail?: string;
+}
+
+const EFFORT_META: Record<string, EffortMeta> = {
+  off: {
+    label: "关闭",
+    hint: "关闭思考 · 直接作答",
+    codexDetail: "关闭思考 (off)：不启用深度推理，直接响应",
+    dshDetail: "关闭思考 (off)：DeepSeek 不开启思考链，响应最快",
+  },
+  none: {
+    label: "关闭",
+    hint: "关闭思考",
+    codexDetail: "关闭思考 (none)",
+  },
+  minimal: {
+    label: "极轻",
+    hint: "极轻度推理",
+    codexDetail: "极轻度推理 (minimal)",
+  },
+  low: {
+    label: "低",
+    hint: "快速响应 · 轻度推理",
+    codexDetail: "低 (low)：对应 Codex 滑块第 1 档，快速响应、轻度推理",
+    dshDetail: "低 (low)：对应 DSH Low 档，轻量思考、响应较快",
+  },
+  medium: {
+    label: "中",
+    hint: "日常均衡 · 速度与深度兼顾",
+    codexDetail: "中 (medium)：对应 Codex 滑块第 2 档，平衡速度与深度",
+  },
+  high: {
+    label: "高",
+    hint: "复杂任务 · 深度推理",
+    codexDetail: "高 (high)：对应 Codex 滑块第 3 档，适合复杂工程任务",
+    dshDetail: "高 (high)：对应 DSH High 档，默认深度思考",
+  },
+  xhigh: {
+    label: "极高",
+    hint: "超高深度推理 (Extra High)",
+    codexDetail: "极高 (xhigh)：对应 Codex 滑块第 4 档，超高推理深度",
+  },
+  max: {
+    label: "Max",
+    hint: "单代理最高深度推理",
+    codexDetail: "Max (max)：对应 Codex 滑块第 5 档，单代理最高推理深度",
+    dshDetail: "Max (max)：对应 DSH Max 档，最深思考模式",
+  },
+  ultra: {
+    label: "Ultra",
+    hint: "最高深度 + 自动派子代理 · 极耗额度",
+    codexDetail: "Ultra (ultra)：最高推理并自动拆分委派多个子代理，消耗额度极快",
+  },
+  persistent: {
+    label: "🔄 持续",
+    hint: "长任务持续推进 · 对应循环图标",
+    codexDetail: "持续模式 (persistent)：对应 Codex 右上角循环箭头，长任务持续推进不轻易停",
+  },
+};
+
+function effortLabel(effort?: string): string {
+  const key = String(effort || "").trim().toLowerCase();
+  return EFFORT_META[key]?.label ?? (effort || "");
+}
+
+function effortHintText(effort?: string): string {
+  const key = String(effort || "").trim().toLowerCase();
+  return EFFORT_META[key]?.hint ?? (key ? `effort=${key}` : "按模型动态适配");
+}
+
+function effortTooltip(effort: string, backend: BackendKind): string {
+  const key = effort.trim().toLowerCase();
+  const meta = EFFORT_META[key];
+  if (!meta) return `reasoning_effort=${effort}`;
+  return backend === "dsh" ? (meta.dshDetail || meta.codexDetail) : meta.codexDetail;
+}
+
 function normalizeServiceTier(value?: string): string {
   if (typeof value !== "string") return "";
   const cleaned = value.trim().toLowerCase();
@@ -443,27 +585,49 @@ function serviceTierLabel(tier?: string, modelId?: string): string {
   const norm = normalizeServiceTier(tier);
   if (!norm) return "跟随配置";
   if (norm === "default") return "标准";
+  if (norm === "priority" || norm === "fast") return "⚡ 快速";
+  if (norm === "ultrafast") return "⚡⚡ 超快";
   const preset = modelId ? modelPresets.find((m) => m.id === modelId) : undefined;
   const matched = preset?.serviceTiers?.find((item) => item.id === norm || isSameServiceTier(item.id, norm));
   if (matched?.name) return matched.name;
-  if (norm === "priority" || norm === "fast") return "Fast";
-  if (norm === "ultrafast") return "Ultrafast";
   if (norm === "flex") return "Flex";
   return norm;
 }
 
-function setDraftModel(model: string, { resetUnsupportedTier = true } = {}) {
-  draftSettings.model = model;
-  const preset = modelPresets.find((m) => m.id === model);
-  const supported = preset?.efforts;
-  if (supported?.length && !supported.includes(draftSettings.reasoningEffort)) {
-    draftSettings.reasoningEffort = supported.includes("high") ? "high" : supported[0];
+function serviceTierTooltip(tier: ModelServiceTier): string {
+  const norm = normalizeServiceTier(tier.id);
+  if (norm === "priority" || norm === "fast") {
+    const extra = tier.description ? `（${tier.description}）` : "（加速响应，消耗更多额度）";
+    return `⚡ 快速模式 · 对应 Codex 左上角小闪电图标 ${extra}`;
   }
-  const currentTier = normalizeServiceTier(draftSettings.serviceTier);
-  if (currentTier && currentTier !== "default" && preset && Array.isArray(preset.serviceTiers)) {
-    const matched = preset.serviceTiers.find((item) => item.id === currentTier || isSameServiceTier(item.id, currentTier));
-    if (matched) draftSettings.serviceTier = matched.id;
-    else if (resetUnsupportedTier) draftSettings.serviceTier = "";
+  if (norm === "ultrafast") {
+    const extra = tier.description ? `（${tier.description}）` : "（最低延迟极速响应）";
+    return `⚡⚡ 超快模式 ${extra}`;
+  }
+  if (norm === "default") return "标准速度 · 1x 速度与标准额度消耗";
+  return tier.description || tier.name;
+}
+
+function setDraftModel(model: string, { resetUnsupportedTier = true } = {}) {
+  const isDsh = draftSettings.backend === "dsh";
+  if (isDsh) {
+    draftSettings.dshModel = model;
+  } else {
+    draftSettings.model = model;
+  }
+  const preset = activePresets().find((m) => m.id === model);
+  const supported = preset?.efforts ?? (isDsh && /^deepseek-/i.test(model) ? DEEPSEEK_DSH_EFFORTS : undefined);
+  const curEffort = activeDraftEffort();
+  if (supported?.length && !supported.includes(curEffort)) {
+    setActiveDraftEffort(supported.includes("high") ? "high" : supported[0]);
+  }
+  if (!isDsh) {
+    const currentTier = normalizeServiceTier(draftSettings.serviceTier);
+    if (currentTier && currentTier !== "default" && preset && Array.isArray(preset.serviceTiers)) {
+      const matched = preset.serviceTiers.find((item) => item.id === currentTier || isSameServiceTier(item.id, currentTier));
+      if (matched) draftSettings.serviceTier = matched.id;
+      else if (resetUnsupportedTier) draftSettings.serviceTier = "";
+    }
   }
 }
 
@@ -481,18 +645,26 @@ function setButtonList(node: HTMLElement, html: string, key: string): boolean {
 }
 
 function renderEffortButtons() {
-  const known = modelPresets.find((m) => m.id === draftSettings.model)?.efforts;
-  const supported = known?.length ? known : [...new Set([...ALL_EFFORTS, draftSettings.reasoningEffort])];
+  const isDsh = draftSettings.backend === "dsh";
+  const activeModel = activeDraftModel();
+  const currentEffort = activeDraftEffort();
+  const known = activePresets().find((m) => m.id === activeModel)?.efforts;
+  const baseEfforts = isDsh
+    ? (/^deepseek-/i.test(activeModel) ? DEEPSEEK_DSH_EFFORTS : DEFAULT_DSH_EFFORTS)
+    : ALL_EFFORTS;
+  const supported = known?.length ? known : [...new Set([...baseEfforts, currentEffort])];
+  el.effortHint.textContent = effortHintText(currentEffort);
+  el.effortHint.title = effortTooltip(currentEffort, draftSettings.backend);
   const html = supported
     .map(
       (ef) =>
-        `<button type="button" data-effort="${escapeHtml(ef)}" class="${ef === draftSettings.reasoningEffort ? "active" : ""}" aria-pressed="${ef === draftSettings.reasoningEffort}">${escapeHtml(ef)}</button>`
+        `<button type="button" data-effort="${escapeHtml(ef)}" class="${ef === currentEffort ? "active" : ""}" aria-pressed="${ef === currentEffort}" title="${escapeHtml(effortTooltip(ef, draftSettings.backend))}">${escapeHtml(effortLabel(ef))}</button>`
     )
     .join("");
   if (!setButtonList(el.effortSeg, html, "data-effort")) return;
   el.effortSeg.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
     btn.addEventListener("click", () => {
-      draftSettings.reasoningEffort = btn.dataset.effort || "high";
+      setActiveDraftEffort(btn.dataset.effort || "high");
       settingsRevision += 1;
       syncSettingsUi();
     });
@@ -500,16 +672,19 @@ function renderEffortButtons() {
 }
 
 function renderModelChips() {
-  const html = modelPresets
+  const activeModel = activeDraftModel();
+  const presets = activePresets();
+  const html = presets
     .map(
       (m) =>
-        `<button type="button" class="chip ${m.id === draftSettings.model ? "active" : ""}" data-model="${escapeHtml(m.id)}" aria-pressed="${m.id === draftSettings.model}">${escapeHtml(m.id)}</button>`
+        `<button type="button" class="chip ${m.id === activeModel ? "active" : ""}" data-model="${escapeHtml(m.id)}" aria-pressed="${m.id === activeModel}">${escapeHtml(m.id)}</button>`
     )
     .join("");
   if (!setButtonList(el.modelChips, html, "data-model")) return;
   el.modelChips.querySelectorAll<HTMLButtonElement>(".chip").forEach((chip) => {
     chip.addEventListener("click", () => {
-      setDraftModel(chip.dataset.model || "gpt-6.2-sol");
+      const fallback = draftSettings.backend === "dsh" ? "deepseek-v4-pro" : "gpt-6.2-sol";
+      setDraftModel(chip.dataset.model || fallback);
       settingsRevision += 1;
       syncSettingsUi();
     });
@@ -536,14 +711,14 @@ function followConfigTierOption(modelId: string): ModelServiceTier {
 function syncServiceTierHint(modelId: string) {
   const label = resolvedConfigServiceTierLabel(modelId);
   if (label) {
-    el.serviceTierHint.textContent = `config.toml: ${label}`;
+    el.serviceTierHint.textContent = `⚡ 对应小闪电 · config.toml: ${label}`;
     el.serviceTierHint.title = configServiceTier
-      ? `~/.codex/config.toml · service_tier=${configServiceTier}`
-      : "~/.codex/config.toml（未显式设置，按标准运行）";
+      ? `⚡ 快速档位对应 Codex 左上角小闪电 · ~/.codex/config.toml service_tier=${configServiceTier}`
+      : "⚡ 快速档位对应 Codex 左上角小闪电 · ~/.codex/config.toml 未显式设置，按标准运行";
     return;
   }
-  el.serviceTierHint.textContent = "service_tier · 按模型动态适配";
-  el.serviceTierHint.title = "";
+  el.serviceTierHint.textContent = "⚡ 对应 Codex 左上角小闪电";
+  el.serviceTierHint.title = "速度档位（非思考强度）：⚡ 快速对应 Codex 左上角小闪电开关";
 }
 
 function renderServiceTierButtons() {
@@ -558,7 +733,7 @@ function renderServiceTierButtons() {
     const norm = normalizeServiceTier(tier.id);
     if (!norm || norm === "default") continue;
     if (options.some((item) => isSameServiceTier(item.id, norm))) continue;
-    options.push({ ...tier, id: norm });
+    options.push({ ...tier, id: norm, name: serviceTierLabel(norm, draftSettings.model) });
   }
   if (currentTier && currentTier !== "default" && !options.some((item) => isSameServiceTier(item.id, currentTier))) {
     options.push({
@@ -575,7 +750,7 @@ function renderServiceTierButtons() {
 
   for (const tier of options) {
     const active = isSameServiceTier(tier.id, currentTier);
-    const title = tier.description || tier.name;
+    const title = serviceTierTooltip(tier);
     let idx = pool.findIndex((btn) => (btn.dataset.serviceTier ?? "") === tier.id);
     if (idx === -1) idx = pool.findIndex((btn) => isSameServiceTier(btn.dataset.serviceTier ?? "", tier.id));
     let btn: HTMLButtonElement;
@@ -616,27 +791,40 @@ function renderServiceTierButtons() {
 }
 
 function syncSettingsUi() {
+  const isDsh = draftSettings.backend === "dsh";
+  const activeModel = activeDraftModel();
   if (document.activeElement !== el.inputModel) {
-    el.inputModel.value = draftSettings.model;
+    el.inputModel.value = activeModel;
   }
+  el.inputModel.placeholder = isDsh ? "例如 deepseek-v4-pro" : "例如 gpt-6.2-sol";
+  const engineLabel = isDsh ? "DSH" : "Codex";
   const currentTier = normalizeServiceTier(draftSettings.serviceTier);
-  const configLabel = resolvedConfigServiceTierLabel(draftSettings.model);
-  const tierSuffix = currentTier
-    ? ` · ${serviceTierLabel(currentTier, draftSettings.model)}`
-    : configLabel
-      ? ` · 跟随(${configLabel})`
-      : "";
-  const summaryText = `${draftSettings.model} · ${draftSettings.reasoningEffort}${tierSuffix}`;
+  const configLabel = isDsh ? null : resolvedConfigServiceTierLabel(draftSettings.model);
+  const tierSuffix = isDsh
+    ? ""
+    : currentTier
+      ? ` · ${serviceTierLabel(currentTier, draftSettings.model)}`
+      : configLabel
+        ? ` · 跟随(${configLabel})`
+        : "";
+  const summaryText = `[${engineLabel}] ${activeModel} · ${effortLabel(activeDraftEffort())}${tierSuffix}`;
   el.settingsSummary.textContent = summaryText;
   el.settingsSummary.title = summaryText;
+  el.backendSeg.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+    const active = b.dataset.backend === draftSettings.backend;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+  el.serviceTierField.hidden = isDsh;
   renderModelChips();
   renderEffortButtons();
-  renderServiceTierButtons();
+  if (!isDsh) renderServiceTierButtons();
   el.sandboxSeg.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
     const active = b.dataset.sandbox === draftSettings.sandbox;
     b.classList.toggle("active", active);
     b.setAttribute("aria-pressed", String(active));
   });
+  renderActiveQuota();
 }
 
 function parseDragonSpeakLevel(value: unknown): DragonSpeakLevel {
@@ -853,8 +1041,74 @@ function quotaWindowLabel(minutes: QuotaWindow["windowDurationMins"], fallback: 
   return minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
 }
 
+function currencySymbol(currency?: string) {
+  const code = String(currency || "CNY").toUpperCase();
+  if (code === "CNY" || code === "RMB") return "¥";
+  if (code === "USD") return "$";
+  return `${code} `;
+}
+
+function formatMoney(value: number, currency?: string) {
+  return `${currencySymbol(currency)}${value.toFixed(2)}`;
+}
+
+function renderDshQuota(dshQuota?: DshQuotaView) {
+  const refreshHint = "点击刷新 DeepSeek 余额与今日用量";
+  const tooltip: string[] = [];
+  let html = "余额 --";
+  if (dshQuota?.status === "unsupported") {
+    html = "余额不可用";
+    if (dshQuota.error) tooltip.push(dshQuota.error);
+  } else if (typeof dshQuota?.balance === "number" && Number.isFinite(dshQuota.balance)) {
+    const currency = dshQuota.currency || "CNY";
+    const isUsd = currency.toUpperCase() === "USD";
+    const balTone = dshQuota.balance <= (isUsd ? 1 : 5)
+      ? " critical"
+      : dshQuota.balance <= (isUsd ? 5 : 20)
+        ? " low"
+        : "";
+    const staleClass = dshQuota.status === "stale" ? " stale" : "";
+    const balanceText = formatMoney(dshQuota.balance, currency);
+    const todayVal = typeof dshQuota.todayUsage === "number" && Number.isFinite(dshQuota.todayUsage)
+      ? dshQuota.todayUsage
+      : 0;
+    const todayText = formatMoney(todayVal, currency);
+    html = `<span class="quota-window${balTone}${staleClass}">余额 ${escapeHtml(balanceText)}</span>` +
+      `<span class="quota-window${staleClass}">今日 ${escapeHtml(todayText)}</span>`;
+
+    const breakdown: string[] = [];
+    if (typeof dshQuota.toppedUpBalance === "number" && Number.isFinite(dshQuota.toppedUpBalance)) {
+      breakdown.push(`充值 ${formatMoney(dshQuota.toppedUpBalance, currency)}`);
+    }
+    if (typeof dshQuota.grantedBalance === "number" && Number.isFinite(dshQuota.grantedBalance) && dshQuota.grantedBalance > 0) {
+      breakdown.push(`赠金 ${formatMoney(dshQuota.grantedBalance, currency)}`);
+    }
+    tooltip.push(
+      `DeepSeek 余额 ${balanceText}` + (breakdown.length ? `（${breakdown.join(" + ")}）` : "")
+    );
+    tooltip.push(`今日用量 ${todayText}${dshQuota.date ? `（${dshQuota.date}）` : ""}`);
+    const sourceLabel = dshQuota.source === "deepseek-api"
+      ? "DeepSeek API 实时查询"
+      : dshQuota.source === "dsh-ledger"
+        ? "DSH 本地账本 (.dshw-usage.json)"
+        : null;
+    const updatedStr = dshQuota.updatedAtMs ? new Date(dshQuota.updatedAtMs).toLocaleTimeString() : null;
+    if (sourceLabel || updatedStr) {
+      tooltip.push([sourceLabel, updatedStr ? `更新于 ${updatedStr}` : null, dshQuota.status === "stale" ? "数据稍旧，待刷新" : null].filter(Boolean).join(" · "));
+    }
+    if (dshQuota.error) tooltip.push(`上次刷新提示：${dshQuota.error}`);
+  } else if (dshQuota?.error) {
+    tooltip.push(dshQuota.error);
+  }
+  if (buttonMarkup.get(el.quotaStrip) !== html) {
+    el.quotaStrip.innerHTML = html;
+    buttonMarkup.set(el.quotaStrip, html);
+  }
+  el.quotaStrip.title = [...tooltip, refreshHint].join("\n");
+}
+
 function renderQuota(quota?: Snapshot["quota"]) {
-  const refreshHint = "点击刷新 Codex 剩余额度";
+  const refreshHint = "点击刷新 Codex 订阅额度";
   const tooltip: string[] = [];
   const windows = [[quota?.primary, "短期"], [quota?.secondary, "长期"]] as const;
   const parts = windows.flatMap(([window, fallback]) => {
@@ -877,6 +1131,14 @@ function renderQuota(quota?: Snapshot["quota"]) {
     buttonMarkup.set(el.quotaStrip, html);
   }
   el.quotaStrip.title = [...tooltip, refreshHint].join("\n");
+}
+
+function renderActiveQuota(snap: Snapshot | null = currentSnapshot) {
+  if (draftSettings.backend === "dsh") {
+    renderDshQuota(snap?.dshQuota);
+  } else {
+    renderQuota(snap?.quota);
+  }
 }
 
 function versionLabel(version: string) {
@@ -953,7 +1215,6 @@ function renderSnapshot(snap: Snapshot) {
     };
   }
   currentSnapshot = snap;
-  renderQuota(snap.quota);
   renderUpdate(snap);
   applyMarkdownSettings(snap.settings);
   syncMarkdownUi();
@@ -962,6 +1223,9 @@ function renderSnapshot(snap: Snapshot) {
   renderBoard(snap);
   if (Array.isArray(snap.models) && snap.models.length > 0) {
     modelPresets = snap.models;
+  }
+  if (Array.isArray(snap.dshModels) && snap.dshModels.length > 0) {
+    dshModelPresets = snap.dshModels;
   }
   configServiceTier = snap.configServiceTier === undefined ? null : snap.configServiceTier;
 
@@ -992,6 +1256,7 @@ function renderSnapshot(snap: Snapshot) {
   if (!isSettingsDirty()) {
     draftSettings = {
       ...snap.settings,
+      dshReasoningEffort: snap.settings.dshReasoningEffort || snap.settings.reasoningEffort || "high",
       serviceTier: normalizeServiceTier(snap.settings.serviceTier),
       dragonSpeakLevel: draftSettings.dragonSpeakLevel,
     };
@@ -999,7 +1264,8 @@ function renderSnapshot(snap: Snapshot) {
   } else {
     renderModelChips();
     renderEffortButtons();
-    renderServiceTierButtons();
+    if (draftSettings.backend !== "dsh") renderServiceTierButtons();
+    renderActiveQuota(snap);
   }
   syncDragonSpeakUi();
 
@@ -1016,9 +1282,9 @@ function renderSnapshot(snap: Snapshot) {
     const emptyMsg =
       viewScope === "session"
         ? boundSessionId
-          ? "当前会话暂无派活记录。在对话里说「让 codex 做 xxx」即可派发，或切到「全部历史」查看以往任务。"
+          ? "当前会话暂无派活记录。在对话里说「让 codex / dsh 做 xxx」即可派发，或切到「全部历史」查看以往任务。"
           : UNBOUND_JOBS_NOTICE
-        : "暂无派活记录。在对话里说「让 codex 做 xxx」即可派发。";
+        : "暂无派活记录。在对话里说「让 codex / dsh 做 xxx」即可派发。";
     setButtonList(el.jobsList, `<div class="empty">${emptyMsg}</div>`, "data-job-id");
     el.detailCard.style.display = "none";
     return;
@@ -1028,10 +1294,13 @@ function renderSnapshot(snap: Snapshot) {
     .map((j) => {
       const st = safeStatus(j.status);
       const sel = j.jobId === selectedJobId ? "selected" : "";
+      const backend = j.backend === "dsh" ? "dsh" : "codex";
+      const backendBadge = `<span class="badge backend-${backend}">${backend === "dsh" ? "DSH" : "Codex"}</span>`;
       const whipBadge =
         j.whipCount > 0 ? `<span class="badge whip">第 ${j.whipCount} 鞭</span>` : "";
-      const rawJobTier =
-        j.resolvedServiceTier || (j.turnServiceTier !== undefined ? j.turnServiceTier : j.serviceTier);
+      const rawJobTier = backend === "dsh"
+        ? ""
+        : j.resolvedServiceTier || (j.turnServiceTier !== undefined ? j.turnServiceTier : j.serviceTier);
       const jobTier = normalizeServiceTier(rawJobTier);
       const speedBadge =
         jobTier && jobTier !== "default"
@@ -1045,8 +1314,9 @@ function renderSnapshot(snap: Snapshot) {
             <span class="badge ${st}">${statusLabel(st)}</span>
           </div>
           <div class="badges">
+            ${backendBadge}
             <span class="badge board-role">${escapeHtml(j.agentName)}</span>
-            <span class="badge meta">${escapeHtml(j.model)} · ${escapeHtml(j.reasoningEffort)}</span>
+            <span class="badge meta">${escapeHtml(j.model)} · ${escapeHtml(effortLabel(j.reasoningEffort))}</span>
             ${speedBadge}
             <span class="badge meta">${escapeHtml(j.sandbox)}</span>
             ${workspaceBadge(j.workspace)}
@@ -1084,13 +1354,15 @@ function renderSnapshot(snap: Snapshot) {
   el.btnDeleteJob.disabled = false;
 
   const detailStatus = safeStatus(detail.status);
-  el.detailCard.style.display = "flex";
-  el.detailTitle.textContent = detail.title;
-  const detailRawTier =
-    detail.resolvedServiceTier || (detail.turnServiceTier !== undefined ? detail.turnServiceTier : detail.serviceTier);
+  const detailBackend = detail.backend === "dsh" ? "DSH" : "Codex";
+  const detailRawTier = detail.backend === "dsh"
+    ? ""
+    : detail.resolvedServiceTier || (detail.turnServiceTier !== undefined ? detail.turnServiceTier : detail.serviceTier);
   const detailTier = normalizeServiceTier(detailRawTier);
   const detailTierPart = detailTier && detailTier !== "default" ? ` · ${serviceTierLabel(detailTier, detail.model)}` : "";
-  el.detailMeta.textContent = `${detail.agentName} · ${statusLabel(detailStatus)}${detailTierPart} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
+  el.detailCard.style.display = "flex";
+  el.detailTitle.textContent = detail.title;
+  el.detailMeta.textContent = `${detailBackend} · ${detail.agentName} · ${statusLabel(detailStatus)}${detailTierPart} · ${fmtDuration(detail.startedAt, detail.finishedAt)}`;
   el.detailThread.textContent = detail.threadId ? detail.threadId.slice(0, 14) : detail.jobId;
   renderDetailWorkspace(detail.workspace, switchedJob);
 
@@ -1205,7 +1477,7 @@ function renderTurnList(tab: "prompts" | "response", turns: JobResponse[]) {
   if (!turns.length) {
     const hint = document.createElement("p");
     hint.className = "empty";
-    hint.textContent = response ? "（Codex 尚未返回回复）" : "（该历史任务早于派活指令记录功能，暂无已保存的派活内容）";
+    hint.textContent = response ? "（代理尚未返回回复）" : "（该历史任务早于派活指令记录功能，暂无已保存的派活内容）";
     content.append(hint);
   }
   for (const turn of turns) {
@@ -1528,6 +1800,18 @@ el.settingsToggle.addEventListener("click", () => {
   el.settingsToggle.setAttribute("aria-expanded", String(!settingsCollapsed));
 });
 
+el.backendSeg.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const nextBackend: BackendKind = btn.dataset.backend === "dsh" ? "dsh" : "codex";
+    if (nextBackend !== draftSettings.backend) {
+      draftSettings.backend = nextBackend;
+      setDraftModel(activeDraftModel());
+      settingsRevision += 1;
+      syncSettingsUi();
+    }
+  });
+});
+
 el.inputModel.addEventListener("input", () => {
   setDraftModel(el.inputModel.value.trim(), { resetUnsupportedTier: false });
   settingsRevision += 1;
@@ -1536,9 +1820,9 @@ el.inputModel.addEventListener("input", () => {
 
 el.inputModel.addEventListener("change", () => {
   const prevTier = draftSettings.serviceTier;
-  const prevEffort = draftSettings.reasoningEffort;
+  const prevEffort = activeDraftEffort();
   setDraftModel(el.inputModel.value.trim(), { resetUnsupportedTier: true });
-  if (draftSettings.serviceTier !== prevTier || draftSettings.reasoningEffort !== prevEffort) {
+  if (draftSettings.serviceTier !== prevTier || activeDraftEffort() !== prevEffort) {
     settingsRevision += 1;
   }
   syncSettingsUi();
@@ -1668,14 +1952,18 @@ el.btnSaveSettings.addEventListener("click", async () => {
     showToast(el.saveToast, "模型名不能为空", true);
     return;
   }
+  setDraftModel(model);
   const savingRevision = settingsRevision;
   el.btnSaveSettings.disabled = true;
   try {
     const res = await mutateSnapshot("app_update_settings", {
       ...scopeArgs(),
-      model,
+      backend: draftSettings.backend,
+      model: draftSettings.model,
+      dsh_model: draftSettings.dshModel,
       reasoning_effort: draftSettings.reasoningEffort,
-      service_tier: canonicalizeDraftServiceTier(draftSettings.serviceTier, model),
+      dsh_reasoning_effort: draftSettings.dshReasoningEffort || "high",
+      service_tier: canonicalizeDraftServiceTier(draftSettings.serviceTier, draftSettings.model),
       sandbox: draftSettings.sandbox,
       ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
     }, (result) => {
@@ -1733,17 +2021,20 @@ el.btnRefresh.addEventListener("click", () => void fetchSnapshot(false));
 el.btnRefreshDiff.addEventListener("click", () => void fetchSnapshot(true));
 
 el.quotaStrip.addEventListener("click", async () => {
+  const targetBackend = draftSettings.backend;
+  const failLabel = targetBackend === "dsh" ? "刷新 DeepSeek 余额失败" : "刷新 Codex 额度失败";
   el.quotaStrip.disabled = true;
   try {
     const res = await mutateSnapshot("app_refresh_quota", {
       ...scopeArgs(),
+      backend: targetBackend,
       selected_job_id: selectedJobId ?? undefined,
     });
     if (res?.isError) {
-      showToast(el.markdownStatus, res.content?.[0]?.text || "刷新 Codex 额度失败", true);
+      showToast(el.markdownStatus, res.content?.[0]?.text || failLabel, true);
     }
   } catch {
-    showToast(el.markdownStatus, "刷新 Codex 额度失败", true);
+    showToast(el.markdownStatus, failLabel, true);
   } finally {
     el.quotaStrip.disabled = false;
   }
@@ -1968,7 +2259,7 @@ el.btnSendWhip.addEventListener("click", async () => {
       content: [
         {
           type: "text",
-          text: `请调用 Codex 监工的 codex_whip 工具对任务 ${targetId} 抽鞭子返工，具体要求：${note}`,
+          text: `请调用 Agent 监工的 codex_whip 工具对任务 ${targetId} 抽鞭子返工，具体要求：${note}`,
         },
       ],
     })) as { isError?: boolean } | undefined;

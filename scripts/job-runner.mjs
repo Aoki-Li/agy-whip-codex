@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { CodexAppServerClient, prepareWorktree } from "../src/codex-runtime.mjs";
+import { DshHeadlessClient } from "../src/dsh-runtime.mjs";
 import { addJobEvent, createJobStore, finishJobRecord, loadJson, normalizeServiceTier } from "../src/job-store.mjs";
 import { normalizeRateLimitsPayload } from "../src/rate-limits.mjs";
 
@@ -261,7 +262,7 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
       if (!finalized) stopAborted(reason, false);
     }, 12_000);
     saveProgress();
-    if (liveJob.activeTurnId) {
+    if (liveJob.activeTurnId || liveJob.backend === "dsh") {
       void client.requestInterrupt(liveJob, reason).catch((error) => warn("interrupt", error));
     }
   }
@@ -286,45 +287,58 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
       throw new Error("后台任务输入无效");
     }
     const turnOptions = {};
-    if (typeof input.baseServiceTier === "string") {
-      const baseTier = normalizeServiceTier(input.baseServiceTier);
-      if (baseTier) liveJob.serviceTier = baseTier;
-      else delete liveJob.serviceTier;
-      dirty = true;
-    }
-    if (input.serviceTierMode === "override" || input.serviceTierMode === "inherit") {
-      const turnTier = normalizeServiceTier(input.serviceTier);
-      turnOptions.serviceTierMode = input.serviceTierMode;
-      turnOptions.serviceTier = input.serviceTierMode === "override" ? turnTier : "";
-      turnOptions.hasTurnServiceTierOverride = input.isWhip && input.hasTurnServiceTierOverride;
-      if (input.isWhip) {
-        if (input.hasTurnServiceTierOverride) liveJob.turnServiceTier = turnOptions.serviceTier;
-        else delete liveJob.turnServiceTier;
-      } else {
-        delete liveJob.turnServiceTier;
+    if (liveJob.backend !== "dsh") {
+      if (typeof input.baseServiceTier === "string") {
+        const baseTier = normalizeServiceTier(input.baseServiceTier);
+        if (baseTier) liveJob.serviceTier = baseTier;
+        else delete liveJob.serviceTier;
+        dirty = true;
       }
-      dirty = true;
+      if (input.serviceTierMode === "override" || input.serviceTierMode === "inherit") {
+        const turnTier = normalizeServiceTier(input.serviceTier);
+        turnOptions.serviceTierMode = input.serviceTierMode;
+        turnOptions.serviceTier = input.serviceTierMode === "override" ? turnTier : "";
+        turnOptions.hasTurnServiceTierOverride = input.isWhip && input.hasTurnServiceTierOverride;
+        if (input.isWhip) {
+          if (input.hasTurnServiceTierOverride) liveJob.turnServiceTier = turnOptions.serviceTier;
+          else delete liveJob.turnServiceTier;
+        } else {
+          delete liveJob.turnServiceTier;
+        }
+        dirty = true;
+      }
     }
 
     const { version } = JSON.parse(readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
-    client = new CodexAppServerClient({
-      version,
-      pluginRoot: PLUGIN_ROOT,
-      dataDir: store.DATA_DIR,
-      onEvent,
-      onProgress,
-      onRateLimits,
-      onModelsDiscovered(models, sourceKey) {
-        try {
-          store.saveCachedModels(models, sourceKey);
-        } catch (error) {
-          warn("model cache write", error);
-        }
-      },
-      onFinalize(job, status, error, eventType, eventText) {
-        if (!shutdown) return finalize(job, status, error, eventType, eventText);
-      },
-    });
+    client = liveJob.backend === "dsh"
+      ? new DshHeadlessClient({
+          version,
+          pluginRoot: PLUGIN_ROOT,
+          dataDir: store.DATA_DIR,
+          onEvent,
+          onProgress,
+          onFinalize(job, status, error, eventType, eventText) {
+            if (!shutdown) return finalize(job, status, error, eventType, eventText);
+          },
+        })
+      : new CodexAppServerClient({
+          version,
+          pluginRoot: PLUGIN_ROOT,
+          dataDir: store.DATA_DIR,
+          onEvent,
+          onProgress,
+          onRateLimits,
+          onModelsDiscovered(models, sourceKey) {
+            try {
+              store.saveCachedModels(models, sourceKey);
+            } catch (error) {
+              warn("model cache write", error);
+            }
+          },
+          onFinalize(job, status, error, eventType, eventText) {
+            if (!shutdown) return finalize(job, status, error, eventType, eventText);
+          },
+        });
     progressInterval = setInterval(saveProgress, 2_000);
     abortInterval = setInterval(pollAbort, 1_000);
     pollAbort();
