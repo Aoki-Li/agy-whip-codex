@@ -54,6 +54,12 @@ const DEFAULT_SPEED_TIERS = [
 
 const DEFAULT_MODEL_PRESETS = [
   {
+    id: "gpt-6.3-astra",
+    displayName: "GPT-6.3-Astra",
+    efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    serviceTiers: DEFAULT_SPEED_TIERS,
+  },
+  {
     id: "gpt-6.2-sol",
     displayName: "GPT-6.2-Sol",
     efforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -129,6 +135,16 @@ function isSameServiceTier(a, b) {
   const normB = normalizeServiceTier(b);
   if (!normA || !normB) return normA === normB;
   return canonicalServiceTierAlias(normA) === canonicalServiceTierAlias(normB);
+}
+
+function resolveModelReasoningEffort(effort, modelPreset) {
+  const supported = modelPreset?.efforts;
+  if (!supported?.length || supported.includes(effort)) return effort;
+  if ((effort === "xhigh" || effort === "ultra") && supported.includes("max")) return "max";
+  if (effort === "minimal" && supported.includes("low")) return "low";
+  if (effort === "none" && supported.includes("off")) return "off";
+  if (effort === "off" && supported.includes("none")) return "none";
+  return supported.includes("high") ? "high" : supported[0];
 }
 
 function resolveModelServiceTier(value, modelPreset) {
@@ -1195,7 +1211,8 @@ export {
   BACKEND_ENUM, PROVIDER_SCHEMA,
   EFFORT_SCHEMA, SERVICE_TIER_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, REQUIRED_SESSION_ID, SESSION_ID_SCHEMA, AGENT_NAME,
   SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK, LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
-  normalizeServiceTier, canonicalServiceTierAlias, dedupeModelServiceTiers, isSameServiceTier, resolveModelServiceTier,
+  normalizeServiceTier, canonicalServiceTierAlias, dedupeModelServiceTiers, isSameServiceTier,
+  resolveModelReasoningEffort, resolveModelServiceTier,
   formatServiceTierLabel, effectiveJobServiceTier,
   defaultAgentName, sliceResponseText, sliceTailSurrogateSafe, truncateDiffText, truncateResponseText, truncateModelResponse, archiveResponseText,
   sanitizeSettings, sanitizeJob, isPidAlive, ownerPid, saveJson, loadJson, loadJsonStrict, withFileLock, addJobEvent,

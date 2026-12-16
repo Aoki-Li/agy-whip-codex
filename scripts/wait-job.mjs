@@ -29,7 +29,7 @@ function readOptions() {
       mode: { type: "string", default: "all" },
       "board-session": { type: "string" },
       "board-since": { type: "string" },
-      timeout: { type: "string", default: "900" },
+      timeout: { type: "string", default: "3600" },
     },
   });
   const { "data-dir": dataDir, job, jobs, whip, mode, timeout, "board-session": sessionId } = values;

@@ -295,6 +295,7 @@ const buttonMarkup = new WeakMap<HTMLElement, string>();
 
 let configServiceTier: string | null = null;
 let modelPresets: ModelPreset[] = [
+  { id: "gpt-6.3-astra", displayName: "GPT-6.3-Astra", efforts: ["persistent", ...DEFAULT_EFFORTS], serviceTiers: FALLBACK_SERVICE_TIERS },
   { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", efforts: DEFAULT_EFFORTS, serviceTiers: FALLBACK_SERVICE_TIERS },
   { id: "gpt-6.2-astra", displayName: "GPT-6.2-Astra", efforts: DEFAULT_EFFORTS, serviceTiers: FALLBACK_SERVICE_TIERS },
   { id: "gpt-6.1-sol", displayName: "GPT-6.1-Sol", efforts: DEFAULT_EFFORTS, serviceTiers: FALLBACK_SERVICE_TIERS },

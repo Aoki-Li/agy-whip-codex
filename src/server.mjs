@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
-  boardPinFields, boardPostFields, boardReadFields, clearBoard, listBoardSummaries,
+  boardClearFields, boardPinFields, boardPostFields, boardReadFields, clearBoard, listBoardSummaries,
   postBoardMessage, readBoard, removeBoardPin, upsertBoardPin,
 } from "./board-store.mjs";
 import {
@@ -19,7 +19,7 @@ import {
   MAX_MODEL_RESPONSE_CHARS, MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, PROVIDER_SCHEMA, REQUIRED_SESSION_ID,
   SANDBOX_ENUM, SESSION_ID_SCHEMA, addJobEvent, archiveResponseText, buildTurnResponse, createJobStore,
   defaultAgentName, effectiveJobServiceTier, finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid,
-  resolveModelServiceTier, sliceResponseText, snapshotResponses, summarizeJob, truncateModelResponse,
+  resolveModelReasoningEffort, resolveModelServiceTier, sliceResponseText, snapshotResponses, summarizeJob, truncateModelResponse,
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier, worktreeGit } from "./codex-runtime.mjs";
 import { inferDshProvider, loadDshModels } from "./dsh-runtime.mjs";
@@ -650,14 +650,15 @@ server.registerTool(
     const effectiveProvider = effectiveBackend === "dsh"
       ? inferDshProvider(effectiveModel, args.provider)
       : undefined;
-    const effectiveEffort =
-      args.reasoning_effort ||
-      (effectiveBackend === "dsh"
-        ? settings.dshReasoningEffort || DEFAULT_SETTINGS.dshReasoningEffort
-        : settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort);
     const modelPreset = effectiveBackend === "codex"
       ? store.loadCachedModels().find((m) => m.id === effectiveModel)
-      : undefined;
+      : loadDshModels().find((m) => m.id === effectiveModel);
+    const defaultEffort = effectiveBackend === "dsh"
+      ? settings.dshReasoningEffort || DEFAULT_SETTINGS.dshReasoningEffort
+      : settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort;
+    const effectiveEffort = args.reasoning_effort
+      ? args.reasoning_effort
+      : resolveModelReasoningEffort(defaultEffort, modelPreset);
     const rawServiceTier = args.service_tier !== undefined ? args.service_tier : settings.serviceTier;
     const effectiveServiceTier = effectiveBackend === "codex"
       ? resolveModelServiceTier(rawServiceTier, modelPreset)
@@ -791,15 +792,22 @@ server.registerTool(
         const policy = store.enforceSandbox(target.sandbox);
         target.sandbox = policy.sandbox;
         downgraded = policy.downgraded;
+        const switchedModel = Boolean(args.model?.trim() && args.model.trim() !== target.model);
         if (args.model?.trim()) {
           target.model = args.model.trim();
           if (target.backend === "dsh") {
             target.provider = inferDshProvider(target.model);
           }
         }
-        if (args.reasoning_effort) target.reasoningEffort = args.reasoning_effort;
         const isCodexTarget = target.backend !== "dsh";
-        const modelPreset = isCodexTarget ? store.loadCachedModels().find((m) => m.id === target.model) : undefined;
+        const modelPreset = isCodexTarget
+          ? store.loadCachedModels().find((m) => m.id === target.model)
+          : loadDshModels().find((m) => m.id === target.model);
+        if (args.reasoning_effort) {
+          target.reasoningEffort = args.reasoning_effort;
+        } else if (switchedModel) {
+          target.reasoningEffort = resolveModelReasoningEffort(target.reasoningEffort, modelPreset);
+        }
         let hasTurnServiceTierOverride = false;
         let effectiveTurnTier = "";
         if (isCodexTarget) {
@@ -1140,12 +1148,17 @@ server.registerTool("board_pin", {
 });
 
 server.registerTool("board_clear", {
-  description: "Clear pins and messages for the explicit conversation.",
-  inputSchema: { session_id: REQUIRED_SESSION_ID },
-}, ({ session_id }, extra) => {
+  description:
+    "Clear or selectively prune pins and messages for the explicit conversation. Omit optional filters to clear everything, pass target ('pins' | 'messages' | 'all') to clear one section, or pass pin_keys / message_seqs / before_seq to remove specific entries.",
+  inputSchema: z.object({ session_id: REQUIRED_SESSION_ID, ...boardClearFields }).strict(),
+}, ({ session_id, ...options }, extra) => {
   assertConversationScope(session_id, extra);
-  clearBoard(DATA_DIR, session_id);
-  return textResult("Board cleared.");
+  try {
+    const summary = clearBoard(DATA_DIR, session_id, options);
+    return textResult(JSON.stringify(summary));
+  } catch (error) {
+    return textResult(`清理黑板失败: ${error?.message || String(error)}`, true);
+  }
 });
 
 // ================= App-only hidden tools =================
@@ -1299,17 +1312,26 @@ server.registerTool(
     const sid = appSessionId(args, extra);
     try {
       store.updateSettingsLocked((next) => {
+        const prevModel = next.model;
+        const prevDshModel = next.dshModel;
         if (args.backend) next.backend = args.backend;
         if (args.model) next.model = args.model.trim();
         if (args.dsh_model) next.dshModel = args.dsh_model.trim();
-        if (args.reasoning_effort) next.reasoningEffort = args.reasoning_effort;
-        if (args.dsh_reasoning_effort) next.dshReasoningEffort = args.dsh_reasoning_effort;
-        if (args.service_tier !== undefined) {
+        if (args.reasoning_effort) {
+          next.reasoningEffort = args.reasoning_effort;
+        } else if (args.model && next.model !== prevModel) {
           const modelPreset = store.loadCachedModels().find((m) => m.id === next.model);
-          next.serviceTier = resolveModelServiceTier(args.service_tier, modelPreset);
-        } else if (args.model && next.serviceTier) {
+          next.reasoningEffort = resolveModelReasoningEffort(next.reasoningEffort, modelPreset);
+        }
+        if (args.dsh_reasoning_effort) {
+          next.dshReasoningEffort = args.dsh_reasoning_effort;
+        } else if (args.dsh_model && next.dshModel !== prevDshModel) {
+          const dshPreset = loadDshModels().find((m) => m.id === next.dshModel);
+          next.dshReasoningEffort = resolveModelReasoningEffort(next.dshReasoningEffort, dshPreset);
+        }
+        if (args.service_tier !== undefined || (args.model && next.serviceTier)) {
           const modelPreset = store.loadCachedModels().find((m) => m.id === next.model);
-          next.serviceTier = resolveModelServiceTier(next.serviceTier, modelPreset);
+          next.serviceTier = resolveModelServiceTier(args.service_tier ?? next.serviceTier, modelPreset);
         }
         if (args.sandbox) next.sandbox = args.sandbox;
         if (args.dragon_speak_level !== undefined) next.dragonSpeakLevel = args.dragon_speak_level;

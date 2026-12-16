@@ -41,7 +41,7 @@ streams live progress into the side pane.
 - `codex_trace(job_id, ...)` reads timestamped execution events on demand. When you need to verify what a worker executed, pass `types: ["cmd", "patch", "tool", "search", "error"]` to inspect commands, exit codes, touched file paths, tool calls, and errors. Pass the returned `next_offset` as `offset` to read the next page. The default `limit` is 30 and the maximum is 100.
 - `codex_abort`: Sends a native `turn/interrupt` signal to stop a running job.
 - `codex_worktree_cleanup(job_id, session_id, force?)` removes a terminal job's detached worktree. Use `force` only when the user has authorized discarding any remaining changes.
-- `board_pin(session_id, key, title, content)` publishes a shared contract. `board_read(session_id, since_seq?, limit?, include_pins?)` reads the board: initial reads (`since_seq` omitted or `0`) include `pins`, while incremental reads (`since_seq > 0`) omit `pins` by default unless `include_pins: true`. Whenever you update or remove a pin mid-wave, post a short `contract` notification via `board_post` so `seq` advances, and pass `include_pins: true` at wave boundaries. `board_clear(session_id)` removes that conversation's pins and messages. Every board call requires the current Conversation ID.
+- `board_pin(session_id, key, title, content)` publishes a shared contract. `board_read(session_id, since_seq?, limit?, include_pins?)` reads the board: initial reads (`since_seq` omitted or `0`) include `pins`, while incremental reads (`since_seq > 0`) omit `pins` by default unless `include_pins: true`. Whenever you update or remove a pin mid-wave, post a short `contract` notification via `board_post` so `seq` advances, and pass `include_pins: true` at wave boundaries. `board_clear(session_id, target?, pin_keys?, message_seqs?, before_seq?)` clears everything (default), clears one section (`target: "pins" | "messages"`), or selectively unpins contracts (`pin_keys`) and prunes old messages (`message_seqs` or `before_seq`) while keeping `seq` monotonic. Every board call requires the current Conversation ID.
 
 ## Overseer Dragon-Speak (Optional L0–L3)
 
@@ -70,7 +70,7 @@ streams live progress into the side pane.
 ## Wait for Completion
 
 1. If `codex_dispatch` or `codex_whip` returns `status: running`, copy the complete `node .../scripts/wait-job.mjs --data-dir ... --job ... --whip ...` command from the reply. The whip number selects the current turn's completion signal.
-2. Run the command in the background with Antigravity's `run_command`, using `WaitMsBeforeAsync=500` and `NotificationTimeoutSeconds=600`.
+2. Run the command in the background with Antigravity's `run_command`, using `WaitMsBeforeAsync=500` and `NotificationTimeoutSeconds=3600` (a 60-minute window prevents mid-run 10-minute cold-cache wakeups on 30–50m Rust/Tauri builds).
 3. Stop calling tools and wait for Antigravity's reactive completion notification.
 4. After the waiter reports a terminal status, call `codex_status(job_id, session_id)` once to read the final result. If the waiter exits with code 2, check the job once and start a new waiter if it is still running.
 
