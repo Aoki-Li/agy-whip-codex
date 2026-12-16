@@ -19,7 +19,7 @@ import {
   MAX_MODEL_RESPONSE_CHARS, MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, PROVIDER_SCHEMA, REQUIRED_SESSION_ID,
   SANDBOX_ENUM, SESSION_ID_SCHEMA, addJobEvent, archiveResponseText, buildTurnResponse, createJobStore,
   defaultAgentName, effectiveJobServiceTier, finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid,
-  resolveModelServiceTier, sliceResponseText, snapshotResponses, summarizeJob,
+  resolveModelServiceTier, sliceResponseText, snapshotResponses, summarizeJob, truncateModelResponse,
 } from "./job-store.mjs";
 import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier, worktreeGit } from "./codex-runtime.mjs";
 import { inferDshProvider, loadDshModels } from "./dsh-runtime.mjs";
@@ -447,7 +447,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     }),
     selectedJob,
     board: sessionId ? readBoard(DATA_DIR, sessionId) : null,
-    boardAgentNames: [...new Set(sessionJobs.map((j) => j.agentName))],
+    boardAgentNames: [...new Set(sessionJobs.filter((j) => j.enableBoard).map((j) => j.agentName))],
   };
 }
 
@@ -482,9 +482,7 @@ function formatJobReplyForModel(job, extraNote = "") {
   if (job.cwd) lines.push(`cwd: ${job.cwd}`);
   if (job.worktreePath) lines.push(`worktree: ${job.worktreePath}`);
   if (extraNote) lines.push(`note: ${extraNote}`);
-  const response = job.lastResponse.length > MAX_MODEL_RESPONSE_CHARS
-    ? `${sliceResponseText(job.lastResponse, MAX_MODEL_RESPONSE_CHARS)}\n（回复已截断，可在侧边栏查看更多）`
-    : job.lastResponse;
+  const response = truncateModelResponse(job.lastResponse, MAX_MODEL_RESPONSE_CHARS);
 
   if (job.status === "running") {
     const script = path.join(PLUGIN_ROOT, "scripts", "wait-job.mjs");
@@ -606,7 +604,7 @@ server.registerTool(
       ),
       title: z.string().optional().describe("Short human-readable title shown in the sidebar monitor."),
       agent_name: AGENT_NAME.optional().describe("Role name for this worker in the monitor and blackboard."),
-      enable_board: z.boolean().optional().describe("Enable the conversation blackboard. Defaults to true with an explicit session_id."),
+      enable_board: z.boolean().optional().describe("Enable the conversation blackboard for multi-agent coordination. Defaults to false; set true for parallel jobs sharing contracts or handoffs."),
       worktree: z.boolean().optional().describe("Run writable jobs in a detached Git worktree created from HEAD."),
       cwd: z.string().optional().describe("Absolute working directory path for Codex."),
       sandbox: SANDBOX_ENUM.optional().describe(
@@ -675,7 +673,7 @@ server.registerTool(
       ...(effectiveProvider ? { provider: effectiveProvider } : {}),
       sessionId: sid,
       agentName: args.agent_name ?? defaultAgentName(jobId, effectiveBackend),
-      enableBoard: Boolean(args.session_id) && args.enable_board !== false,
+      enableBoard: Boolean(sid) && args.enable_board === true,
       developerInstructions: args.developer_instructions,
       ownerInstanceId: INSTANCE_ID,
       launchNonce,
@@ -775,7 +773,7 @@ server.registerTool(
     try {
       store.updateJobs((jobs) => {
         const target = findScopedJob(jobs, args.job_id, sid);
-        if (!target || (target.enableBoard && target.sessionId !== sid)) return;
+        if (!target || (target.sessionId && target.sessionId !== sid)) return;
         let message;
         if (!target.threadId) {
           message = `任务 ${args.job_id} 尚无 threadId，无法续接返工。`;
@@ -1105,11 +1103,14 @@ server.registerTool("codex_worktree_cleanup", {
 });
 
 server.registerTool("board_read", {
-  description: "Read the explicit conversation's pinned contracts and messages. For incremental reads, advance since_seq using the last returned message.",
+  description: "Read the explicit conversation's pinned contracts and messages. Incremental reads (since_seq > 0) omit pins by default unless include_pins=true; advance since_seq using the last returned message.",
   inputSchema: { session_id: REQUIRED_SESSION_ID, ...boardReadFields },
-}, ({ session_id, since_seq, limit = 30 }, extra) => {
+}, ({ session_id, since_seq, limit = 30, include_pins }, extra) => {
   assertConversationScope(session_id, extra);
-  return withDragonSpeakContent(JSON.stringify(readBoard(DATA_DIR, session_id, { sinceSeq: since_seq, limit })), session_id);
+  const showPins = include_pins ?? (since_seq === undefined || since_seq === 0);
+  const board = readBoard(DATA_DIR, session_id, { sinceSeq: since_seq, limit });
+  if (!showPins) delete board.pins;
+  return withDragonSpeakContent(JSON.stringify(board), session_id);
 });
 
 server.registerTool("board_post", {

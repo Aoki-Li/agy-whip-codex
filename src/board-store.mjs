@@ -11,6 +11,9 @@ const pause = new Int32Array(new SharedArrayBuffer(4));
 export const boardReadFields = {
   since_seq: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   limit: z.number().int().min(1).max(MAX_MESSAGES).optional(),
+  include_pins: z.boolean().optional().describe(
+    "Include pinned contracts. Defaults to true on initial reads (since_seq omitted or 0) and false on incremental reads (since_seq > 0)."
+  ),
 };
 export const boardPostFields = {
   body: z.string().trim().min(1).max(4_000),

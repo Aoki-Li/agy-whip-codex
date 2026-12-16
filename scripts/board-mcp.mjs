@@ -34,15 +34,15 @@ try {
   const server = new McpServer({ name: "overseer-board", version: "1.4.2" });
 
   server.registerTool("board_read", {
-    description: "Read pinned contracts and messages from your conversation's blackboard. When paging, advance since_seq using the last returned message.",
+    description: "Read pinned contracts and messages from your conversation's blackboard. Incremental reads (since_seq > 0) omit pins by default unless include_pins=true. When paging, advance since_seq using the last returned message.",
     inputSchema: z.object({
       ...boardReadFields,
       limit: z.number().int().min(1).max(30).optional(),
-      include_pins: z.boolean().optional(),
     }).strict(),
-  }, ({ since_seq, limit = 12, include_pins = true }) => {
+  }, ({ since_seq, limit = 12, include_pins }) => {
+    const showPins = include_pins ?? (since_seq === undefined || since_seq === 0);
     const { seq, pins, messages } = readBoard(dataDir, sessionId, { sinceSeq: since_seq, limit });
-    return reply({ seq, ...(include_pins ? { pins } : {}), messages });
+    return reply({ seq, ...(showPins ? { pins } : {}), messages });
   });
 
   server.registerTool("board_post", {

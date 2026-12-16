@@ -461,7 +461,7 @@ function activeDraftModel(): string {
 
 function activeDraftEffort(): string {
   return draftSettings.backend === "dsh"
-    ? (draftSettings.dshReasoningEffort || draftSettings.reasoningEffort || "high")
+    ? (draftSettings.dshReasoningEffort || "high")
     : (draftSettings.reasoningEffort || "high");
 }
 
@@ -1256,7 +1256,7 @@ function renderSnapshot(snap: Snapshot) {
   if (!isSettingsDirty()) {
     draftSettings = {
       ...snap.settings,
-      dshReasoningEffort: snap.settings.dshReasoningEffort || snap.settings.reasoningEffort || "high",
+      dshReasoningEffort: snap.settings.dshReasoningEffort || "high",
       serviceTier: normalizeServiceTier(snap.settings.serviceTier),
       dragonSpeakLevel: draftSettings.dragonSpeakLevel,
     };

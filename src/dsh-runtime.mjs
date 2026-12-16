@@ -335,7 +335,11 @@ function buildDshPatchYaml(job, { pluginRoot, dataDir }) {
 
 function buildDshPrompt(job, prompt) {
   if (job.threadId) return prompt;
-  const sections = [];
+  const sections = [
+    "Output discipline: Prefer targeted file/line reads over dumping large files. " +
+    "Keep your final reply concise (<=30 lines for implementation tasks: changed files, verification results, and open risks; " +
+    "for read-only reviews, list prioritized findings with exact file:line references). Do not paste large code blocks or raw command logs unless explicitly requested.",
+  ];
   if (job.developerInstructions?.trim()) {
     sections.push(job.developerInstructions.trim());
   }

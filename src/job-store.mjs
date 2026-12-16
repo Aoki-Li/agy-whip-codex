@@ -23,7 +23,8 @@ const MAX_STORED_TURN_RESPONSE_CHARS = 32_000;
 const MAX_LATEST_RESPONSE_CHARS = 60_000;
 const MAX_SNAPSHOT_RESPONSES_BYTES = 240_000;
 const MAX_STORED_RESPONSE_CHARS = 120_000;
-const MAX_MODEL_RESPONSE_CHARS = 16_000;
+const MAX_MODEL_RESPONSE_CHARS = 6_000;
+const MODEL_RESPONSE_OMISSION_MARKER = "\n\n…（中间输出已省略，可在侧边栏查看完整回复）…\n\n";
 const MAX_DIFF_CHARS = 40_000;
 const DIFF_TRUNCATION_MARKER = "\n\n... [diff 已截断，超过 40000 字符]";
 const HISTORY_RESPONSE_TRUNCATION = "\n\n…（该轮历史回复已截断）";
@@ -201,13 +202,24 @@ function loadJsonStrict(filePath, fallbackOnEnoent) {
   }
 }
 
+const RENAME_PAUSE = new Int32Array(new SharedArrayBuffer(4));
+
 function saveJson(filePath, value, instanceId, { mode, compact = false } = {}) {
   const owner = JOB_ID_PATTERN.test(instanceId ?? "") ? instanceId : "tmp";
   const tmp = `${filePath}.${owner}.${crypto.randomBytes(8).toString("hex")}.tmp`;
   try {
     const serialized = compact ? JSON.stringify(value) : JSON.stringify(value, null, 2);
     fs.writeFileSync(tmp, serialized, { encoding: "utf8", mode, flag: "wx" });
-    fs.renameSync(tmp, filePath);
+    const deadline = Date.now() + 1000;
+    while (true) {
+      try {
+        fs.renameSync(tmp, filePath);
+        break;
+      } catch (renameError) {
+        if (!["EBUSY", "EPERM", "EACCES"].includes(renameError.code) || Date.now() >= deadline) throw renameError;
+        Atomics.wait(RENAME_PAUSE, 0, 0, 10);
+      }
+    }
   } catch (error) {
     if (error.code !== "EEXIST" || error.syscall !== "open") {
       try {
@@ -238,7 +250,7 @@ function sanitizeSettings(raw) {
     model,
     dshModel,
     reasoningEffort,
-    dshReasoningEffort: dshEffortRes.success ? dshEffortRes.data : reasoningEffort,
+    dshReasoningEffort: dshEffortRes.success ? dshEffortRes.data : DEFAULT_SETTINGS.dshReasoningEffort,
     serviceTier: normalizeServiceTier(obj.serviceTier),
     sandbox: sandboxRes.success ? sandboxRes.data : DEFAULT_SETTINGS.sandbox,
     approvalPolicy: "never", // Only non-interactive mode supported until approval UI exists
@@ -274,6 +286,16 @@ function truncateDiffText(raw) {
 
 function truncateResponseText(text, limit, marker) {
   return text.length > limit ? sliceResponseText(text, limit - marker.length) + marker : text;
+}
+
+function truncateModelResponse(text, limit = MAX_MODEL_RESPONSE_CHARS) {
+  if (typeof text !== "string" || text.length <= limit) return text || "";
+  const budget = limit - MODEL_RESPONSE_OMISSION_MARKER.length;
+  if (budget <= 0) return sliceTailSurrogateSafe(text, Math.max(0, limit));
+  const headBudget = Math.max(1, Math.floor(budget * 0.25));
+  const head = sliceResponseText(text, headBudget);
+  const tail = sliceTailSurrogateSafe(text, Math.max(0, budget - head.length));
+  return head + MODEL_RESPONSE_OMISSION_MARKER + tail;
 }
 
 function archiveResponseText(text) {
@@ -1175,7 +1197,7 @@ export {
   SANDBOX_ENUM, VALID_STATUSES, SANDBOX_RANK, LAUNCH_CLAIM_DEADLINE_MS, RUNNER_HEARTBEAT_STALE_MS,
   normalizeServiceTier, canonicalServiceTierAlias, dedupeModelServiceTiers, isSameServiceTier, resolveModelServiceTier,
   formatServiceTierLabel, effectiveJobServiceTier,
-  defaultAgentName, sliceResponseText, sliceTailSurrogateSafe, truncateDiffText, truncateResponseText, archiveResponseText,
+  defaultAgentName, sliceResponseText, sliceTailSurrogateSafe, truncateDiffText, truncateResponseText, truncateModelResponse, archiveResponseText,
   sanitizeSettings, sanitizeJob, isPidAlive, ownerPid, saveJson, loadJson, loadJsonStrict, withFileLock, addJobEvent,
   buildTurnResponse, finishJobRecord, snapshotResponses, summarizeJob, signalName, createJobStore,
 };
