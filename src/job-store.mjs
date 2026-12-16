@@ -36,7 +36,7 @@ const DEFAULT_SETTINGS = {
   model: "gpt-6.2-sol",
   dshModel: "deepseek-v4-pro",
   reasoningEffort: "high",
-  dshReasoningEffort: "high",
+  dshReasoningEffort: "max",
   serviceTier: "",
   sandbox: "workspace-write",
   approvalPolicy: "never",

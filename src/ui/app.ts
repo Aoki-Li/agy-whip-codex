@@ -395,7 +395,7 @@ let draftSettings: Settings = {
   model: "gpt-6.2-sol",
   dshModel: "deepseek-v4-pro",
   reasoningEffort: "high",
-  dshReasoningEffort: "high",
+  dshReasoningEffort: "max",
   serviceTier: "",
   sandbox: "workspace-write",
   approvalPolicy: "never",
@@ -461,7 +461,7 @@ function activeDraftModel(): string {
 
 function activeDraftEffort(): string {
   return draftSettings.backend === "dsh"
-    ? (draftSettings.dshReasoningEffort || "high")
+    ? (draftSettings.dshReasoningEffort || "max")
     : (draftSettings.reasoningEffort || "high");
 }
 
@@ -1256,7 +1256,7 @@ function renderSnapshot(snap: Snapshot) {
   if (!isSettingsDirty()) {
     draftSettings = {
       ...snap.settings,
-      dshReasoningEffort: snap.settings.dshReasoningEffort || "high",
+      dshReasoningEffort: snap.settings.dshReasoningEffort || "max",
       serviceTier: normalizeServiceTier(snap.settings.serviceTier),
       dragonSpeakLevel: draftSettings.dragonSpeakLevel,
     };
@@ -1962,7 +1962,7 @@ el.btnSaveSettings.addEventListener("click", async () => {
       model: draftSettings.model,
       dsh_model: draftSettings.dshModel,
       reasoning_effort: draftSettings.reasoningEffort,
-      dsh_reasoning_effort: draftSettings.dshReasoningEffort || "high",
+      dsh_reasoning_effort: draftSettings.dshReasoningEffort || "max",
       service_tier: canonicalizeDraftServiceTier(draftSettings.serviceTier, draftSettings.model),
       sandbox: draftSettings.sandbox,
       ...(selectedJobId ? { selected_job_id: selectedJobId } : {}),
