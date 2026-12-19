@@ -1,6 +1,13 @@
 {
   "name": "codex-overseer",
-  "version": "1.5.5",
+  "version": "1.5.7",
+  "author": "kingrichsound",
+  "contributors": [
+    "Aoki-Li",
+    "loosqk",
+    "cangercat",
+    "HamsterKun"
+  ],
   "license": "MIT",
   "type": "module",
   "repository": {

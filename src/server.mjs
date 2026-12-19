@@ -18,14 +18,15 @@ import {
   AGENT_NAME, BACKEND_ENUM, DEFAULT_SETTINGS, EFFORT_SCHEMA, SERVICE_TIER_INPUT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS,
   MAX_MODEL_RESPONSE_CHARS, MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, PROVIDER_SCHEMA, REQUIRED_SESSION_ID,
   SANDBOX_ENUM, SESSION_ID_SCHEMA, addJobEvent, archiveResponseText, buildTurnResponse, createJobStore,
-  defaultAgentName, effectiveJobServiceTier, finishJobRecord, formatServiceTierLabel, isPidAlive, ownerPid,
+  defaultAgentName, effectiveJobServiceTier, finishJobRecord, formatServiceTierLabel,
   resolveModelReasoningEffort, resolveModelServiceTier, sliceResponseText, snapshotResponses, summarizeJob, truncateModelResponse,
 } from "./job-store.mjs";
-import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier, worktreeGit } from "./codex-runtime.mjs";
+import { CodexAppServerClient, collectGitInfo, readLocalConfigServiceTier } from "./codex-runtime.mjs";
 import { inferDshProvider, loadDshModels } from "./dsh-runtime.mjs";
 import { createDshUsageTracker } from "./dsh-usage.mjs";
 import { buildQuotaView, normalizeRateLimitsPayload } from "./rate-limits.mjs";
 import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
+import { canAccessAppJob, createWorktreeCleanup } from "./worktree-cleanup.mjs";
 import { formatJobWorkspace } from "./workspace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -49,7 +50,8 @@ const store = createJobStore({
     path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", path.basename(PLUGIN_ROOT)),
   instanceId: INSTANCE_ID,
 });
-const { DATA_DIR, WORKTREES_DIR } = store;
+const { DATA_DIR } = store;
+const { cleanupJobWorktree, isWorktreeCleanupBusy } = createWorktreeCleanup({ store, instanceId: INSTANCE_ID });
 const APP_URI = "ui://codex-overseer/monitor.html";
 const PKG_MANIFEST = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
 const VERSION = PKG_MANIFEST.version;
@@ -165,13 +167,13 @@ function abortJob(jobId, sessionId, reason, expectedWhipCount) {
     if (launchNonce) {
       delete job.launchNonce;
       delete job.launchDeadlineAt;
-      cleanup = () => store.removeTurnInput(jobId, whipCount, launchNonce);
+      cleanup = { whipCount, launchNonce };
       result = { ok: true, message: `已中止尚未启动的任务 (${jobId})` };
       return [finishJobRecord(job, "aborted", reason, "abort", reason)];
     }
     if (!store.isJobOwnerAlive(job)) {
       const message = `后台 Runner 已退出，已将任务 (${jobId}) 标记为中止`;
-      cleanup = () => store.removeAbortSignal(jobId, whipCount);
+      cleanup = { whipCount };
       result = { ok: true, message };
       return [finishJobRecord(job, "aborted", message, "abort", message)];
     }
@@ -185,7 +187,13 @@ function abortJob(jobId, sessionId, reason, expectedWhipCount) {
     result = { ok: true, message: `已提交急停请求 (${jobId})，等待后台 Runner 响应` };
     return [];
   });
-  if (cleanup) cleanupJobSidecar(cleanup);
+  if (cleanup) {
+    const { whipCount, launchNonce } = cleanup;
+    if (launchNonce) cleanupJobSidecar(() => store.removeTurnInput(jobId, whipCount, launchNonce));
+    cleanupJobSidecar(() => store.removeAbortSignal(jobId, whipCount));
+    cleanupJobSidecar(() => store.removeHeartbeat(jobId, whipCount));
+    cleanupJobSidecar(() => store.removeLaunchError(jobId, whipCount));
+  }
   return result;
 }
 
@@ -325,6 +333,15 @@ function assertConversationScope(sessionId, extra) {
   }
 }
 
+// 清理或删除任务时只比对会话 ID。传输层 sessionId 仅在没有会话 ID 时兜底。
+function jobMutationSessionId(explicit, extra) {
+  const meta = extra?._meta;
+  const ids = [explicit, meta?.["com.google.antigravity/conversationId"], meta?.conversationId]
+    .filter((id) => typeof id === "string" && id.trim());
+  if (new Set(ids).size > 1) return null;
+  return ids[0] ?? extractSessionId(undefined, extra);
+}
+
 // Compact snapshot for model-facing tools, bounded below Antigravity's 1 MiB limit.
 function buildCompactSnapshot(selectedJobId, sessionId) {
   const jobs = reconcileIfNeeded();
@@ -385,9 +402,15 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
   const sessionJobs = sessionId ? allJobs.filter((job) => job.sessionId === sessionId) : [];
   const effectiveScope = scope === "session" ? "session" : "all";
   const scopedJobs = effectiveScope === "session" ? sessionJobs : allJobs;
+  const history = { clearable: 0, blockedByWorktree: 0, running: 0 };
+  for (const job of scopedJobs) {
+    if (job.status === "running") history.running++;
+    else if (job.worktreePath) history.blockedByWorktree++;
+    else history.clearable++;
+  }
   // All History can list every job, but details for session jobs require that session's binding.
   const target =
-    (selectedJobId ? scopedJobs.find((j) => j.jobId === selectedJobId && (!j.sessionId || j.sessionId === sessionId)) : null) ||
+    (selectedJobId ? scopedJobs.find((j) => j.jobId === selectedJobId && canAccessAppJob(j, effectiveScope, sessionId)) : null) ||
     sessionJobs[0] ||
     null;
   let selectedJob = null;
@@ -398,8 +421,12 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     if (refreshGit && (targetWorkspace.kind === "direct" || targetWorkspace.kind === "worktree")) {
       liveWorktreeDiff = await collectGitInfo(targetWorkspace.copyPath, target.worktreeBase);
     }
+    const cleanupBusy = Boolean(target.worktreePath && isWorktreeCleanupBusy(target));
     selectedJob = {
       ...summarizeJob(target),
+      canDelete: target.status !== "running" && !target.worktreePath,
+      canCleanupWorktree: target.status !== "running" && Boolean(target.worktreePath) && !cleanupBusy,
+      cleanupBusy,
       workspace: targetWorkspace,
       events: target.events.slice(-150),
       promptCount: target.prompts.length,
@@ -423,6 +450,7 @@ async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
     engine: engineSnapshot(allJobs),
     activeSessionId: sessionId,
     scope: effectiveScope,
+    history,
     counts: {
       session: sessionJobs.length,
       all: allJobs.length,
@@ -618,7 +646,7 @@ server.registerTool(
         "Optional one-off reasoning effort override; omit to use the user's saved default."
       ),
       service_tier: SERVICE_TIER_INPUT_SCHEMA.optional().describe(
-        "Optional one-off Codex speed tier override (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml); omit to use the user's saved default. Ignored for DSH."
+        "Optional one-off Codex speed tier override (e.g. standard/default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml); omit to use the user's saved default. Ignored for DSH."
       ),
       developer_instructions: z
         .string()
@@ -754,7 +782,7 @@ server.registerTool(
       model: z.string().optional().describe("Optional model override for this rework turn."),
       reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
       service_tier: SERVICE_TIER_INPUT_SCHEMA.optional().describe(
-        "Optional one-off Codex speed tier override for this rework turn only (e.g. default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml). Does not change the job's baseline tier for later turns. Ignored for DSH."
+        "Optional one-off Codex speed tier override for this rework turn only (e.g. standard/default, fast, priority, ultrafast, or auto/inherit to follow ~/.codex/config.toml). Does not change the job's baseline tier for later turns. Ignored for DSH."
       ),
       wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
     },
@@ -1044,70 +1072,17 @@ function withDragonSpeakContent(text, sessionId) {
 }
 
 server.registerTool("codex_worktree_cleanup", {
-  description: "Remove a terminal job's detached Git worktree after integrating its changes.",
+  description: "Remove a terminal job's detached Git worktree after integration. Use force only with explicit user authorization to discard uncommitted changes or remove an orphaned worktree.",
   inputSchema: {
     job_id: z.string().min(1),
     session_id: SESSION_ID_SCHEMA,
-    force: z.boolean().optional().describe("Allow Git to discard uncommitted worktree changes."),
+    force: z.boolean().optional().describe("Requires explicit user authorization to discard changes or remove an orphaned worktree."),
   },
 }, async ({ job_id, session_id, force }, extra) => {
-  const sid = extractSessionId(session_id, extra);
-  assertConversationScope(sid, extra);
-  let job;
-  let rejection = jobNotFound(job_id);
-  store.updateJobs((jobs) => {
-    const target = findScopedJob(jobs, job_id, sid);
-    if (!target) return;
-    if (target.status === "running" ||
-        (target.worktreePreparing && store.isJobOwnerAlive(target)) ||
-        isPidAlive(ownerPid(target.worktreeCleanupOwner))) {
-      rejection = textResult("The job or its worktree is busy.", true);
-      return;
-    }
-    if (!target.worktreePath) {
-      rejection = textResult("No job worktree to remove.");
-      return;
-    }
-    if (!/^[a-zA-Z0-9_-]+$/.test(job_id) ||
-        target.worktreePath !== path.join(WORKTREES_DIR, job_id) || !target.originRepoRoot) {
-      rejection = textResult("Invalid job worktree location.", true);
-      return;
-    }
-    job = target;
-    job.worktreeCleanupOwner = INSTANCE_ID;
-    return [];
-  });
-  if (!job) return rejection;
-
-  let removed = false;
-  try {
-    try {
-      await worktreeGit(job.originRepoRoot, ["worktree", "remove", ...(force ? ["--force"] : []), job.worktreePath]);
-    } catch (error) {
-      // A previous cleanup may have removed the worktree before recording success.
-      if (fs.existsSync(job.worktreePath)) throw error;
-      const registered = await worktreeGit(job.originRepoRoot, ["worktree", "list", "--porcelain", "-z"]);
-      if (registered.split("\0").some((field) =>
-        field.startsWith("worktree ") && path.normalize(field.slice(9)) === path.normalize(job.worktreePath))) {
-        throw error;
-      }
-    }
-    removed = true;
-    return textResult("Job worktree removed.");
-  } catch (error) {
-    return textResult((error.stderr?.trim() || error.message).slice(0, 1200), true);
-  } finally {
-    store.updateJobs((jobs) => {
-      const target = findScopedJob(jobs, job_id, sid);
-      if (target?.worktreeCleanupOwner !== INSTANCE_ID) return;
-      delete target.worktreeCleanupOwner;
-      if (removed) {
-        delete target.worktreePath;
-        addJobEvent(target, "worktree", "已清理独立 worktree");
-      }
-      return [];
-    });
-  }
+  const sid = jobMutationSessionId(session_id, extra);
+  if (sid === null) return jobNotFound(job_id);
+  const res = await cleanupJobWorktree({ source: "model", jobId: job_id, sessionId: sid, force });
+  return res.code === "NOT_FOUND" ? jobNotFound(job_id) : textResult(res.message, !res.ok);
 });
 
 server.registerTool("board_read", {
@@ -1425,6 +1400,33 @@ server.registerTool(
   }
 );
 
+server.registerTool("app_cleanup_worktree", {
+  title: "App Cleanup Worktree",
+  description: "Check or clean a terminal job's worktree using the current sidebar selection and confirmation.",
+  inputSchema: {
+    job_id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+    scope: SCOPE_ENUM.optional(),
+    session_id: SESSION_ID_SCHEMA,
+    force: z.boolean().optional(),
+    whip_count: z.number().int().min(0),
+    confirmation: z.string().optional(),
+  },
+  _meta: APP_ONLY_META,
+}, async (args, extra) => {
+  const sid = jobMutationSessionId(args.session_id, extra);
+  if (sid === null) return jobNotFound(args.job_id);
+  const scope = args.scope ?? (sid ? "session" : "all");
+  const res = await cleanupJobWorktree({
+    source: "app", jobId: args.job_id, sessionId: sid, scope,
+    whipCount: args.whip_count, force: args.force, confirmation: args.confirmation,
+  });
+  if (res.code === "NOT_FOUND") return jobNotFound(args.job_id);
+  return {
+    ...textResult(res.message, !res.ok),
+    structuredContent: { ...await buildAppSnapshot(args.job_id, false, scope, sid), cleanup: res },
+  };
+});
+
 server.registerTool(
   "app_delete_job",
   {
@@ -1438,12 +1440,12 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
-    const sid = appSessionId(args, extra);
+    const sid = jobMutationSessionId(args.session_id, extra);
+    if (sid === null) return jobNotFound(args.job_id);
     const scope = args.scope || (sid ? "session" : "all");
     let job;
     store.updateJobs((jobs) => {
-      if (scope === "session" && !sid) return;
-      job = findScopedJob(jobs, args.job_id, sid);
+      job = jobs.find((j) => j.jobId === args.job_id && canAccessAppJob(j, scope, sid));
       if (!job || job.status === "running" || job.worktreePath) return;
       jobs.splice(jobs.indexOf(job), 1);
       return [];

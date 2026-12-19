@@ -1,7 +1,7 @@
 {
   "name": "codex-overseer",
   "displayName": "Agent 监工",
-  "version": "1.5.5",
+  "version": "1.5.7",
   "description": "Run parallel OpenAI Codex and DeepSeek Harness (dsh) jobs with optional Git worktrees, event-driven waits, and a shared conversation blackboard in the sidebar.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
@@ -9,7 +9,7 @@
     "让 Codex 和 DSH 并行协作实现这个需求，先在黑板置顶契约，完成后由你审查验收",
     "派只读模式的 DSH 或 Codex 对当前改动做一次深度 Code Review"
   ],
-  "author": "Aoki-Li (forked from kingrichsound)",
+  "author": "kingrichsound (upstream) · Aoki-Li (DSH fork)",
   "homepage": "https://github.com/Aoki-Li/agy-whip-codex",
   "repository": "https://github.com/Aoki-Li/agy-whip-codex"
 }

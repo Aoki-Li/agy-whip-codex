@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { CodexAppServerClient, prepareWorktree } from "../src/codex-runtime.mjs";
 import { DshHeadlessClient } from "../src/dsh-runtime.mjs";
-import { addJobEvent, createJobStore, finishJobRecord, loadJson, normalizeServiceTier } from "../src/job-store.mjs";
+import { addJobEvent, createJobStore, finishJobRecord, loadJson, normalizeServiceTier, withFileLock } from "../src/job-store.mjs";
 import { normalizeRateLimitsPayload } from "../src/rate-limits.mjs";
 
 const RUNNER_INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
@@ -19,6 +19,7 @@ const PROGRESS_FIELDS = [
 ];
 const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES", "EINTR", "EAGAIN"]);
 const DEFAULT_ABORT_REASON = "任务已被中止";
+const INLINE_HEARTBEAT_INTERVAL_MS = 30_000;
 const LOST_OWNERSHIP_REASON = "任务记录已被回收，后台 Runner 已停止执行";
 
 function readOptions() {
@@ -58,7 +59,13 @@ async function ensureCompletionSignal(store, job) {
   // updateJobs already attempts publication after committing the terminal record.
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      if (!store.readCompletionSignal(job.jobId, job.whipCount)) store.writeCompletionSignal(job);
+      if (store.readCompletionSignal(job.jobId, job.whipCount)) return;
+      // A deletion may have won the lock since the terminal record was committed.
+      withFileLock(store.JOBS_LOCK, RUNNER_INSTANCE_ID, () => {
+        const current = store.loadJobsStrict().find((record) =>
+          record.jobId === job.jobId && record.whipCount === job.whipCount && record.status === job.status);
+        if (current) store.writeCompletionSignal(current, 50);
+      });
       return;
     } catch (error) {
       const code = error.code ?? error.errors?.[0]?.code;
@@ -75,25 +82,38 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
   const store = createJobStore({ dataDir, instanceId: RUNNER_INSTANCE_ID });
   const isRunningTurn = (job) => job.jobId === jobId && job.status === "running" && job.whipCount === whipCount;
   const ownsTurn = (job) => isRunningTurn(job) && job.ownerInstanceId === RUNNER_INSTANCE_ID;
+  // A failed read must never look like a deleted turn.
+  const monitor = store.createJobsMonitor(store.loadJobsStrict);
   let liveJob;
-  store.updateJobs((jobs) => {
-    const target = jobs.find((job) => isRunningTurn(job) && job.launchNonce === launchNonce);
-    if (!target) return;
-    const now = new Date().toISOString();
-    Object.assign(target, {
-      ownerInstanceId: RUNNER_INSTANCE_ID,
-      runnerPid: process.pid,
-      heartbeatAt: now,
-      updatedAt: now,
-    });
-    delete target.launchNonce;
-    delete target.launchDeadlineAt;
-    liveJob = target;
-    return [];
-  });
-  if (!liveJob) return;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      let claimed;
+      store.updateJobs((jobs) => {
+        const target = jobs.find((job) => isRunningTurn(job) && job.launchNonce === launchNonce);
+        if (!target) return;
+        const now = new Date().toISOString();
+        Object.assign(target, {
+          ownerInstanceId: RUNNER_INSTANCE_ID,
+          runnerPid: process.pid,
+          heartbeatAt: now,
+          updatedAt: now,
+        });
+        delete target.launchNonce;
+        delete target.launchDeadlineAt;
+        claimed = target;
+        return [];
+      }, { beforeRelease: monitor.markWritten });
+      if (!claimed) return;
+      liveJob = claimed;
+      break;
+    } catch (error) {
+      if (attempt === 4) throw error;
+      await delay(100 * 2 ** attempt);
+    }
+  }
 
   let client;
+  let lastInlineHeartbeatAt = Date.parse(liveJob.heartbeatAt);
   let dirty = false;
   let finalized = false;
   let progressInterval;
@@ -124,21 +144,27 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
     });
   }
 
-  function flushProgress() {
-    if (finalized || shutdown) return;
-    let owned = false;
-    store.updateJobs((jobs) => {
-      const target = jobs.find(ownsTurn);
-      if (!target) return;
-      owned = true;
-      target.heartbeatAt = new Date().toISOString();
-      if (dirty) {
-        copyProgress(target, liveJob);
-        target.updatedAt = target.heartbeatAt;
-      }
-      return [];
-    });
-    dirty = false;
+  function flushProgress(heartbeatAt, refreshHeartbeat = false) {
+    let owned;
+    if (dirty || refreshHeartbeat) {
+      store.updateJobs((jobs) => {
+        const target = jobs.find(ownsTurn);
+        if (!target) return;
+        owned = true;
+        if (dirty) {
+          copyProgress(target, liveJob);
+          target.updatedAt = heartbeatAt;
+        }
+        target.heartbeatAt = heartbeatAt;
+        return [];
+      }, { beforeRelease: monitor.markWritten });
+      if (owned) lastInlineHeartbeatAt = Date.parse(heartbeatAt);
+      dirty = false;
+    } else {
+      const jobs = monitor.readIfChanged();
+      if (!jobs) return;
+      owned = jobs.some(ownsTurn);
+    }
     // The record was recovered (e.g. heartbeat judged stale after sleep), aborted, or deleted.
     // Stop the engine so a turn nobody owns cannot keep editing files.
     if (!owned && !finalized && !shutdown) stopAborted(LOST_OWNERSHIP_REASON, false);
@@ -150,7 +176,7 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
 
   function onProgress(_job, { immediate } = {}) {
     dirty = true;
-    if (immediate) flushProgress();
+    if (immediate) saveProgress();
   }
 
   async function finalize(job, status, error, eventType, eventText) {
@@ -159,11 +185,16 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
     if (job.status === "running") finishJobRecord(job, status, error, eventType, eventText);
 
     let committed;
+    let takenOver;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
+        committed = undefined;
         store.updateJobs((jobs) => {
           const target = jobs.find(ownsTurn);
-          if (!target) return;
+          if (!target) {
+            takenOver = jobs.some(isRunningTurn);
+            return;
+          }
           copyProgress(target, job);
           Object.assign(target, {
             status: job.status,
@@ -182,14 +213,17 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
         await delay(100 * (attempt + 1));
       }
     }
-    if (!committed) return;
+    // An external abort or deletion can race with our last heartbeat.
+    if (takenOver) return;
     try {
-      await ensureCompletionSignal(store, committed);
+      if (committed) await ensureCompletionSignal(store, committed);
     } finally {
-      try {
-        store.removeAbortSignal(jobId, whipCount);
-      } catch (error) {
-        warn("abort signal cleanup", error);
+      for (const remove of [store.removeHeartbeat, store.removeLaunchError, store.removeAbortSignal]) {
+        try {
+          remove(jobId, whipCount);
+        } catch (error) {
+          warn("turn signal cleanup", error);
+        }
       }
     }
   }
@@ -234,8 +268,17 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
   }
 
   function saveProgress() {
+    if (finalized || shutdown) return;
+    const heartbeatAt = new Date().toISOString();
+    let refreshHeartbeat = false;
     try {
-      flushProgress();
+      store.writeHeartbeat(jobId, whipCount, RUNNER_INSTANCE_ID, heartbeatAt);
+    } catch (error) {
+      warn("heartbeat persistence", error);
+      refreshHeartbeat = Date.now() - lastInlineHeartbeatAt >= INLINE_HEARTBEAT_INTERVAL_MS;
+    }
+    try {
+      flushProgress(heartbeatAt, refreshHeartbeat);
     } catch (error) {
       warn("progress persistence", error);
     }
@@ -354,7 +397,11 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
       await prepareWorktree(liveJob, {
         worktreesDir: store.WORKTREES_DIR,
         onEvent,
-        onPersist: (job) => onProgress(job, { immediate: true }),
+        onPersist() {
+          // Git must not create a checkout until its path is recorded.
+          dirty = true;
+          flushProgress(new Date().toISOString());
+        },
         isCancelled: () => liveJob.cancelRequested || Boolean(shutdown),
       });
     }
@@ -396,8 +443,9 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
   }
 }
 
+let options;
 try {
-  const options = readOptions();
+  options = readOptions();
   if (options.detachLaunch) {
     // Double-fork detaches PPID so host process-tree kills on MCP reload cannot reach the runner.
     const child = spawn(process.execPath, [
@@ -416,6 +464,14 @@ try {
     await run(options);
   }
 } catch (error) {
+  if (options && !options.detachLaunch) {
+    try {
+      const store = createJobStore({ dataDir: options.dataDir, instanceId: RUNNER_INSTANCE_ID });
+      store.writeLaunchError(options.jobId, options.whipCount, error.message);
+    } catch (writeError) {
+      warn("launch error persistence", writeError);
+    }
+  }
   console.error(error.message);
   process.exitCode = 1;
 }

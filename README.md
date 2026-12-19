@@ -9,17 +9,17 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![Fork of kingrichsound/agy-whip-codex](https://img.shields.io/badge/Fork%20of-kingrichsound%2Fagy--whip--codex%20v1.5.5-1d4ed8?style=flat-square)](https://github.com/kingrichsound/agy-whip-codex)
+[![Upstream: kingrichsound/agy-whip-codex](https://img.shields.io/badge/Upstream-kingrichsound%2Fagy--whip--codex%20v1.5.7-1d4ed8?style=flat-square)](https://github.com/kingrichsound/agy-whip-codex)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A5%2020-339933?style=flat-square)](https://nodejs.org/)
 [![Protocol](https://img.shields.io/badge/Runtime-Codex%20%2B%20DSH%20Headless-047857?style=flat-square)](https://openai.com/codex/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-047857?style=flat-square)](./LICENSE)
 
 </div>
 
-> [!NOTE]
-> **100% AI 协作生成 & 本 Fork 署名说明**：
-> - 原版上游项目 [kingrichsound/agy-whip-codex](https://github.com/kingrichsound/agy-whip-codex)（`v1.5.5`）由 Antigravity（Gemini）与 Codex（GPT）协作生成，MIT 协议开源。
-> - **本 Fork 中的全部新增特性、DSH 双引擎适配、额度/余额切换条、中文档位对齐、线程静默归档、Windows 锁与历史压缩加固，以及本文档更新，均由 Antigravity（Gemini）在真实对话中设计、编写并实机验证完成**。
+> [!IMPORTANT]
+> **开源署名与上游致谢（Upstream Attribution）**：
+> - 本仓库衍生自原作者 **[@kingrichsound](https://github.com/kingrichsound)** 开源的 **[kingrichsound/agy-whip-codex](https://github.com/kingrichsound/agy-whip-codex)**（MIT 协议，保留原作者完整版权声明 [`LICENSE`](./LICENSE)），特此致谢原作者构建的核心架构，以及上游社区贡献者 **[@loosqk](https://github.com/loosqk)**（速度档位 PR #3、孤儿 Worktree 恢复与侧边栏安全清理 PR #4）、**[@cangercat](https://github.com/cangercat)**（`standard` 档位别名 PR #5）与 **[@HamsterKun](https://github.com/HamsterKun)**（Windows AppX Codex 检测 PR #2）。
+> - 本 Fork 由 **[@Aoki-Li](https://github.com/Aoki-Li)** 结合日常双引擎需求在 Antigravity（Gemini）协助下维护（仓库地址指向本 Fork 仅用于确保双引擎版克隆安装命令与版本匹配）。
 
 - **纯官方本地协议直连**：Codex 仅调用本机官方 `codex app-server --stdio`，DSH 仅调用本机 `DeepSeek Harness` 无头运行时（`dsh --profile headless`）；**不抓包、不碰第三方反代**，任务与黑板仅存本机 `${PLUGIN_DATA}`。
 - **零日常打扰**：不挂常驻 `AGENTS.md` 或 `hooks.json`，不点名 Codex / DSH 时完全隐身；GitHub 版本检查按 6h 缓存（设 `CODEX_OVERSEER_DISABLE_UPDATE_CHECK=1` 可关）。
@@ -40,8 +40,14 @@
   - Codex 思考强度按钮对齐桌面端中文与图标：**低 · 中 · 高 · 极高 · Max · Ultra · 🔄 持续**，速度档位标注 **跟随配置 · 标准 · ⚡ 快速**（模型支持时含 **⚡⚡ 超快**），选中任意档位时右侧实时显示一句大白话说明。
 - **Codex 桌面端静默隐藏线程**：
   - 派活线程使用 `ambient_suggestions` 来源并在回合结束后自动 `thread/archive`，避免后台监工任务刷屏污染 Codex Desktop 左侧会话列表。
-- **Windows 大文件锁与历史自动压缩加固**：
-  - `jobs.lock` 默认等待超时加固至 `20s`，历史任务上限收口至 `20` 条并采用紧凑 JSON；超过最近 5 条的已完成历史任务自动压缩冗长流事件与完整 `diffText`，避免 Windows 实时扫描导致跨进程抢锁超时。
+- **Windows 心跳剥离、大文件锁与历史自动压缩加固**：
+  - 同步上游 `v1.5.7` 将后台 Runner 的 2 秒存活心跳剥离至独立轻量 `*.hb.json` 文件，消除多任务并发读写 `jobs.json` 风暴与 NTFS 瞬态 `EPERM` 抢锁。
+  - `jobs.lock` 默认等待超时加固至 `20s`，历史任务上限收口至 `20` 条并自动压缩旧记录冗长流事件与完整 `diffText`。
+- **省 Token 轻上下文监工工作流**：
+  - 单任务默认关闭协作黑板（多人并行按需开启），黑板增量读取（`since_seq > 0`）默认免重发置顶契约，支持 `board_clear` 局部清理旧留言/指定契约。
+  - 60 分钟无打扰 `fs.watch` 门铃秒醒等待（消除长编译任务每 10–15 分钟冷缓存误唤醒），内置三级轻验收与 2 鞭止损 Handoff 接力规范。
+- **孤儿 Worktree 恢复与侧边栏一键安全清理（集成自上游 [@loosqk](https://github.com/loosqk) PR #4）**：
+  - 任务详情新增「清理 Worktree」按钮与内联二次确认（区分未提交脏改动与原仓库丢失的孤儿目录），彻底解决孤儿 Worktree 历史记录无法删除的死锁。
 - **更名为「Agent 监工」**：
   - 侧边栏入口、标题与提示文案统一更名为 **Agent 监工**；保留 `agy-whip-codex` 目录名与 `open_codex_monitor` / `codex_*` 等内部 MCP 工具名以完全兼容既有会话与 Skill。
 
@@ -75,8 +81,8 @@
 
 - **抗热重载独立 Runner**：每轮任务由 Double-Fork 独立进程执行，触发宿主重载不误杀在途任务，平时 0 常驻守护进程。
 - **工作区指示器 & 彩色 Diff**：卡片并排展示沙箱权限与工作区/Worktree 状态，详情一键复制路径；Diff 文件胶囊点击直开 Antigravity。
-- **多轮 Markdown & 一键抽鞭子**：共享 `原文 / MD` 切换（`marked` + `DOMPurify`），保留多轮回复与派活指令，可顺着原线程打回返工。
-- **并行 Worktree & 协作黑板**：支持多角色 detached Git worktree 并行施工、会话隔离黑板置顶契约与 `fs.watch` 事件唤醒。
+- **多轮 Markdown & 一键抽鞭子**：共享 `原文 / MD` 切换（`marked` + `DOMPurify`），保留最近 20 轮回复与派活指令，可顺着原线程打回返工。
+- **并行 Worktree & 协作黑板**：支持多角色 detached Git worktree 并行施工、会话隔离黑板置顶契约与 `fs.watch` 事件唤醒。可在侧边栏任务详情中清理独立 Worktree，有未提交改动或原仓库已丢失时需二次确认。
 - **单向「龙语」彩蛋（L0–L3）**：底部可选开关，默认 `L0` 关闭；开启后仅作用于发给子代理的指令与黑板，不污染聊天与代码。
 
 ---
@@ -137,6 +143,7 @@ git clone https://github.com/Aoki-Li/agy-whip-codex.git "$p" && cd "$p" && npm c
 │   ├── dsh-usage.mjs         # [Fork] DeepSeek 余额与今日用量追踪（本地账本 + 官方 API）
 │   ├── rate-limits.mjs       # Codex 剩余额度归一化与隐私过滤
 │   ├── workspace.mjs         # 跨平台工作区五态与路径缩写
+│   ├── worktree-cleanup.mjs  # 独立/孤儿 Worktree 三态安全探测与清理确认引擎
 │   ├── update-check.mjs      # SemVer 2.0.0 与 GitHub Releases 静默检查
 │   ├── board-store.mjs       # 会话级并发安全黑板
 │   ├── dragon-speak.mjs      # 单向龙语（L0–L3）裁剪与去重
@@ -149,7 +156,8 @@ git clone https://github.com/Aoki-Li/agy-whip-codex.git "$p" && cd "$p" && npm c
 
 ## 致谢与 License
 
-- 上游原仓库：[kingrichsound/agy-whip-codex](https://github.com/kingrichsound/agy-whip-codex)（MIT），感谢原作者构建的优秀基础架构。
-- 本 Fork 扩展功能与文档由 **Antigravity（Gemini）** 协助编写与验证。
+- **上游原作者与主仓库**：[@kingrichsound](https://github.com/kingrichsound) · [kingrichsound/agy-whip-codex](https://github.com/kingrichsound/agy-whip-codex)（[MIT License](./LICENSE)，`Copyright (c) 2026 kingrichsound`）。
+- **上游社区贡献致谢**：[@loosqk](https://github.com/loosqk)（PR #3 Codex 速度档位、PR #4 孤儿 Worktree 恢复与侧边栏安全清理）、[@cangercat](https://github.com/cangercat)（PR #5 `standard` 速度档位别名）、[@HamsterKun](https://github.com/HamsterKun)（PR #2 Windows AppX Codex 检测）。
+- **本双引擎衍生分支维护**：[@Aoki-Li](https://github.com/Aoki-Li)（由 Antigravity / Gemini 协助开发与实机验证）。
 - 龙语规则与语料改编自 [gpt-dragon-speak](https://github.com/2909603024qwj-spec/gpt-dragon-speak)（MIT）；UI 构建期使用 [marked](https://github.com/markedjs/marked) 与 [DOMPurify](https://github.com/cure53/DOMPurify)（详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)）。
 - 基于 [MIT License](./LICENSE) 开源。
